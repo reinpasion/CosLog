@@ -53,11 +53,22 @@ impl Island {
         for c in parts.iter_mut() {
             match c.kind {
                 Kind::Os => { c.iv = dt.max(c.val * 10.0 / NS as f64); c.nt = 0.0; }
-                Kind::Tr => {
-                    let nn = c.val; let l2 = 1.0 / (nn * nn);
-                    let mu = (if c.pn > 0.0 && c.pn < 1.0 { c.pn } else { 0.995 }) * l2.sqrt();
-                    let d = l2 - mu * mu;
-                    c.g = [dt * l2 / d, -dt * mu / d, dt / d];
+                Kind::Tr if c.valid_parameters() => {
+                    let turns = c.val;
+                    // The diagonal conductances are in the ratio turns squared.
+                    let span = turns.max(1.0 / turns);
+                    if !valid_number(span * span) {
+                        c.invalid_params = true;
+                        continue;
+                    }
+                    let primary = dt / (1.0 - c.pn * c.pn);
+                    let secondary = primary * turns;
+                    let g = [primary, -secondary * c.pn, secondary * turns];
+                    if g.into_iter().all(valid_number) {
+                        c.g = g;
+                    } else {
+                        c.invalid_params = true;
+                    }
                 }
                 _ => {}
             }
@@ -198,13 +209,18 @@ impl Island {
         }
         self.active.retain(|&i| i != usize::MAX);
 
-        self.a.fill(0.0);
-        self.z.fill(0.0);
-        for n in 0..self.n - 1 { self.a[n * self.m + n] = spec::GROUND_CONDUCTANCE; }
+        self.work_a.fill(0.0);
+        self.work_z.fill(0.0);
+        for n in 0..self.n - 1 { self.work_a[n * self.m + n] = spec::GROUND_CONDUCTANCE; }
         for &(index, value) in &self.stamps {
-            if index < matrix_len { self.a[index] += value; }
-            else { self.z[index - matrix_len] += value; }
+            if index < matrix_len { self.work_a[index] += value; }
+            else { self.work_z[index - matrix_len] += value; }
         }
+        if !self.work_a.iter().chain(&self.work_z).copied().all(valid_number) {
+            return SolveStatus::InvalidParameters;
+        }
+        std::mem::swap(&mut self.a, &mut self.work_a);
+        std::mem::swap(&mut self.z, &mut self.work_z);
         SolveStatus::Solved
     }
 
@@ -333,9 +349,18 @@ impl Island {
             return SolveStatus::InvalidParameters;
         }
 
-        let mut parts = std::mem::take(&mut self.parts);
-        let status = self.solve_step(&parts, next_t);
-        self.solve_status = Some(status);
+        let parts = std::mem::take(&mut self.parts);
+        let mut status = self.solve_step(&parts, next_t);
+        self.parts = parts;
+        if status == SolveStatus::Solved {
+            // Device updates read the trial solution and stay isolated until all validate.
+            let mut candidate = self.parts.clone();
+            if candidate.iter_mut().all(|c| self.post(c, next_t)) {
+                self.parts = candidate;
+            } else {
+                status = SolveStatus::InvalidParameters;
+            }
+        }
         if status == SolveStatus::Solved {
             self.t = next_t;
             self.sc += 1;
@@ -344,9 +369,8 @@ impl Island {
             for nn in 1..self.n {
                 if self.v[nn].abs() > self.mv { self.mv = self.v[nn].abs(); self.mn = nn; }
             }
-            for c in &mut parts { self.post(c); }
         }
-        self.parts = parts;
+        self.solve_status = Some(status);
         status
     }
 
@@ -371,19 +395,19 @@ impl Island {
         SolveStatus::NotConverged
     }
 
-    fn post(&mut self, c: &mut Part) {
+    fn post(&self, c: &mut Part, next_t: f64) -> bool {
         use Kind::*;
         let (a, b) = (c.nd[0], *c.nd.get(1).unwrap_or(&0));
         let d = *c.nd.get(2).unwrap_or(&0);
         let e = *c.nd.get(3).unwrap_or(&0);
-        let v = self.v[a] - self.v[b];
+        let v = self.trial_v[a] - self.trial_v[b];
         let (dt, k) = (self.dt, self.kf);
         match c.kind {
             C => c.vp = v,
             L => c.ip += dt / c.val * v,
-            Tr => { let v2 = self.v[d] - self.v[e]; c.ip += c.g[0] * v + c.g[1] * v2; c.is += c.g[1] * v + c.g[2] * v2; }
+            Tr => { let v2 = self.trial_v[d] - self.trial_v[e]; c.ip += c.g[0] * v + c.g[1] * v2; c.is += c.g[1] * v + c.g[2] * v2; }
             Vm | Am | Om | Lg => {
-                let r = match c.kind { Vm => v, Lg => self.v[a], _ => v * 1e3 };
+                let r = match c.kind { Vm => v, Lg => self.trial_v[a], _ => v * 1e3 };
                 c.av = c.av * k + r * (1.0 - k); c.sq = c.sq * k + r * r * (1.0 - k);
             }
             _ => {}
@@ -391,12 +415,12 @@ impl Island {
         match c.kind {
             Lamp => c.gl = c.gl * k + (v * v / c.val / if c.pn > 0.0 { c.pn } else { 0.5 }).min(1.0) * (1.0 - k),
             Ctr => {
-                let ck = self.v[a] > c.val / 2.0;
-                if self.v[b] > c.val / 2.0 { c.cnt = 0; } else if ck && !c.pc { c.cnt = (c.cnt + 1) & 15; }
+                let ck = self.trial_v[a] > c.val / 2.0;
+                if self.trial_v[b] > c.val / 2.0 { c.cnt = 0; } else if ck && !c.pc { c.cnt = (c.cnt + 1) & 15; }
                 c.pc = ck;
             }
             Jk | Srf | Tf => {
-                let h = |i: usize| self.v[c.nd[i]] > c.val / 2.0;
+                let h = |i: usize| self.trial_v[c.nd[i]] > c.val / 2.0;
                 let ck = h(1);
                 if ck && !c.pc {
                     let (a1, a2) = (h(0), h(2));
@@ -409,15 +433,15 @@ impl Island {
                 c.pc = ck;
             }
             Tm => {
-                let n = &c.nd; let g = self.v[n[1]];
-                let (vc, t1, t2) = (self.v[n[7]] - g, self.v[n[2]] - g, self.v[n[3]] - g);
-                if self.v[n[0]] - g < 1.5 || self.v[n[6]] - g < 0.7 { c.qs = false; }
+                let n = &c.nd; let g = self.trial_v[n[1]];
+                let (vc, t1, t2) = (self.trial_v[n[7]] - g, self.trial_v[n[2]] - g, self.trial_v[n[3]] - g);
+                if self.trial_v[n[0]] - g < 1.5 || self.trial_v[n[6]] - g < 0.7 { c.qs = false; }
                 else { if t2 > vc { c.qs = false; } if t1 < vc / 2.0 { c.qs = true; } }
             }
             Bz => c.bv = c.bv * k + v.abs() * (1.0 - k),
             Dff => {
-                let ck = self.v[b] > c.val / 2.0;
-                if ck && !c.pc { c.st = self.v[a] > c.val / 2.0; }
+                let ck = self.trial_v[b] > c.val / 2.0;
+                if ck && !c.pc { c.st = self.trial_v[a] > c.val / 2.0; }
                 c.pc = ck;
             }
             Fu if !c.bl => { let i = v * 100.0; c.ht = 0f64.max(c.ht + dt * ((i / c.val).powi(2) - 1.0) * 20.0); if c.ht > 1.0 { c.bl = true; } }
@@ -428,11 +452,11 @@ impl Island {
                 c.ang += c.w * dt * 0.05;
             }
             Led => c.gl = c.gl * k + (0f64.max(c.cur) / 0.01).min(1.0) * (1.0 - k),
-            Os if self.t >= c.nt => {
-                c.nt = (c.nt + c.iv).max(self.t);
-                let y = self.v[a];
+            Os if next_t >= c.nt => {
+                c.nt = (c.nt + c.iv).max(next_t);
+                let y = self.trial_v[a];
                 if c.ti >= NS { c.wt += 1; if (c.py <= c.tl && y > c.tl) || c.wt > NS * 2 { c.ti = 0; c.wt = 0; } }
-                if c.ti < NS { c.ta[c.ti] = y as f32; c.tb[c.ti] = self.v[b] as f32; c.ti += 1; }
+                if c.ti < NS { c.ta[c.ti] = y as f32; c.tb[c.ti] = self.trial_v[b] as f32; c.ti += 1; }
                 c.py = y;
             }
             _ => {}
@@ -444,7 +468,10 @@ impl Island {
             Nm | Pm => c.cur = self.mos_id(c),
             _ => {}
         }
-        if self.sc & 3 == 0 { self.pk(c, v); }
+        if (self.sc + 1) & 3 == 0 { self.pk(c, v); }
+        [c.nt, c.vp, c.ip, c.is, c.av, c.sq, c.gl, c.bv, c.ht, c.w, c.ang, c.cur,
+            c.pi, c.pv, c.ia, c.pw, c.py].into_iter().all(f64::is_finite)
+            && c.ta.iter().chain(&c.tb).all(|sample| sample.is_finite())
     }
 
     fn diode_i(&self, c: &Part) -> f64 {
@@ -454,7 +481,7 @@ impl Island {
         let is = if c.kind == Led { c.led_is } else if c.kind == Sd { 1e-8 } else { 1e-14 };
         let vt = 0.02585 * nn;
         let lo = if c.kind == Zd { -(v - 0.65 + 0.98) } else { -1e3 };
-        let vd = self.v[a] - self.v[b];
+        let vd = self.trial_v[a] - self.trial_v[b];
         let v0 = lo.max(vd.min(vt * (100.0 / is).ln()));
         let ef = (v0 / vt).exp(); let mut i0 = is * (ef - 1.0); let mut g = is / vt * ef;
         if c.kind == Zd { let er = ((-v0 - v + 0.65) / 0.02585).exp(); i0 -= is * (er - 1.0); g += is / 0.02585 * er; }
@@ -463,14 +490,14 @@ impl Island {
     fn bjt_ic(&self, c: &Part) -> f64 {
         let s = if c.kind == Kind::Npn { 1.0 } else { -1.0 };
         let (bb, cc, em) = (c.nd[0], c.nd[1], c.nd[2]);
-        let be = (s * (self.v[bb] - self.v[em])).min(0.9); let bc = (s * (self.v[bb] - self.v[cc])).min(0.9);
+        let be = (s * (self.trial_v[bb] - self.trial_v[em])).min(0.9); let bc = (s * (self.trial_v[bb] - self.trial_v[cc])).min(0.9);
         let (is, vt) = (1e-14, 0.02585);
         s * (is * ((be / vt).exp() - 1.0) - 2.0 * is * ((bc / vt).exp() - 1.0))
     }
     fn mos_id(&self, c: &Part) -> f64 {
         let s = if c.kind == Kind::Nm { 1.0 } else { -1.0 };
         let (gg, dd, ss) = (c.nd[0], c.nd[1], c.nd[2]);
-        let vgs = s * (self.v[gg] - self.v[ss]); let vds = s * (self.v[dd] - self.v[ss]); let vo = vgs - c.val;
+        let vgs = s * (self.trial_v[gg] - self.trial_v[ss]); let vds = s * (self.trial_v[dd] - self.trial_v[ss]); let vo = vgs - c.val;
         let be = if c.pn > 0.0 { c.pn } else { 0.01 };
         let id = if vo <= 0.0 { 0.0 } else if vds < vo { be * (vo * vds - vds * vds / 2.0) } else { be / 2.0 * vo * vo };
         s * id
@@ -487,8 +514,8 @@ impl Island {
             L => i = c.ip.abs(),
             Tr => i = c.ip.abs().max(c.is.abs()),
             D | Sd | Led | Zd => { i = c.cur.abs(); p = av * i; vm = if v < 0.0 { av } else { 0.0 }; }
-            Npn | Pnp | Nm | Pm => { vm = (self.v[c.nd[1]] - self.v[c.nd[2]]).abs(); i = c.cur.abs(); p = vm * i; }
-            _ => if let Some(r) = c.row { i = self.x[self.n - 1 + r].abs(); } else if c.kind == Am { i = av * 1e3; } else { return; }
+            Npn | Pnp | Nm | Pm => { vm = (self.trial_v[c.nd[1]] - self.trial_v[c.nd[2]]).abs(); i = c.cur.abs(); p = vm * i; }
+            _ => if let Some(r) = c.row { i = self.trial_x[self.n - 1 + r].abs(); } else if c.kind == Am { i = av * 1e3; } else { return; }
         }
         if i > c.pi { c.pi = i; }
         c.ia = c.ia * self.kp + i * (1.0 - self.kp);
@@ -514,7 +541,8 @@ impl Island {
         if self.t == start { return; }
         for c in self.parts.iter_mut().filter(|c| c.kind == Kind::Os) {
             let (mn, mx) = c.ta.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
-            c.tl = if (mx - mn) as f64 > 1e-3 { (mx + mn) as f64 / 2.0 } else { 0.0 };
+            let (mn, mx) = (f64::from(mn), f64::from(mx));
+            c.tl = if mx - mn > 1e-3 { (mx + mn) / 2.0 } else { 0.0 };
         }
     }
 }

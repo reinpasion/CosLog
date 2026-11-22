@@ -64,6 +64,9 @@ pub fn statics(proj: &Project, qs: f64) -> Vec<Diag> {
     let n = nl.n_nodes;
     let mut o = vec![];
     if !nl.has_ground { o.push(dg(Level::Error, spec::msg("noGround", &[]))); }
+    if nl.parts.iter().any(|c| c.used_fallback) {
+        o.push(dg(Level::Warn, spec::FALLBACK_MESSAGE));
+    }
     let (mut deg, mut uf) = (vec![0u32; n], Uf::new(n));
     for (i, c) in nl.parts.iter().enumerate() {
         let nd = &c.gnd; let t = c.kind;

@@ -135,6 +135,7 @@ fn compact(s: &Value, h: &str) -> Value {
             o.insert("l".into(), Value::Array(p["pins"].as_array().unwrap().iter().map(|q| q.get("label").cloned().unwrap_or(Value::Null)).collect())); }
         if p["bbox"].is_array() { o.insert("b".into(), p["bbox"].clone()); }
         if p["nonlinear"] == true { o.insert("N".into(), json!(1)); }
+        if p["tolerance"] == true { o.insert("T".into(), json!(1)); }
         for k in ["v", "f"] { if let Some(d) = p["defaults"].get(k) { if !d.is_null() { o.insert(k.into(), d.clone()); } } }
         let a: Vec<Value> = p["params"].as_array().unwrap().iter().map(|pa| {
             let k = pa["key"].as_str().unwrap();

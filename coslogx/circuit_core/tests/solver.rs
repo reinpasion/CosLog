@@ -373,32 +373,151 @@ fn ideal_source_across_ground_reports_unsolvable() {
 
 #[test]
 fn invalid_parameters_leave_other_islands_running() {
-    let mut b = B::new();
-    let r1 = b.add(Kind::R, 0.0, 0.0, None);
-    let r2 = b.add(Kind::R, 0.0, 100.0, None);
-    let v = b.add(Kind::Dc, 200.0, 0.0, Some("3"));
-    let g = b.add(Kind::Gnd, 200.0, 40.0, None);
-    b.conn(r1, 0, r2, 0);
-    b.conn(r1, 1, r2, 1);
-    b.conn(v, 1, g, 0);
+    use circuit_core::{diagnostics::{self, DynAcc, Faults, Level}, spec};
 
-    for (resistance, other, tolerance) in [
-        ("NaN", "1k", "0"),
-        ("Inf", "1k", "0"),
-        ("1e999", "1k", "0"),
-        ("1e300", "1k", "0"),
-        ("1e-310", "1k", "0"),
-        ("1e151", "1e-150", "0"),
-        ("1k", "1k", "200"),
+    for (kind, value, tolerance, parallel) in [
+        (Kind::Dc, "NaN", None, None),
+        (Kind::Dc, "Inf", None, None),
+        (Kind::Dc, "1e309", None, None),
+        (Kind::Dc, "-Infinity", None, None),
+        (Kind::R, "1k", Some("108.42429320272497"), None),
+        (Kind::Tr, "1e300", None, None),
+        (Kind::Tr, "1e151", None, None),
+        (Kind::R, "1e151", None, Some("1e-150")),
+        (Kind::R, "1e-310", None, None),
     ] {
-        b.c[r1].set("v", resistance.into());
-        b.c[r2].set("v", other.into());
-        b.c[r1].set("p", tolerance.into());
-        let mut s = Sim::new(&b.proj(), 1.0);
-        s.advance_to(1e-3, None);
-        assert_eq!(s.islands[0].solve_status, Some(SolveStatus::InvalidParameters), "{resistance}, {other}, {tolerance}%");
+        let mut b = B::new();
+        let bad = b.add(kind, 0.0, 0.0, Some(value));
+        if let Some(p) = tolerance { b.c[bad].set("p", p.into()); }
+        if let Some(other) = parallel {
+            let r = b.add(Kind::R, 0.0, 100.0, Some(other));
+            b.conn(bad, 0, r, 0);
+            b.conn(bad, 1, r, 1);
+        }
+        let supply = b.add(Kind::Dc, 600.0, 0.0, Some("3"));
+        let meter = b.add(Kind::Vm, 800.0, 0.0, None);
+        b.c[meter].r = 1;
+        let g1 = b.add(Kind::Gnd, 600.0, 40.0, None);
+        let g2 = b.add(Kind::Gnd, 800.0, 40.0, None);
+        b.conn(supply, 0, meter, 0);
+        b.conn(supply, 1, g1, 0);
+        b.conn(meter, 1, g2, 0);
+
+        let project = b.proj();
+        let mut s = Sim::new(&project, 1.0);
+        s.advance_to(0.25, None);
+        assert_eq!(s.islands[0].solve_status, Some(SolveStatus::InvalidParameters), "{kind:?} {value}, {tolerance:?}");
+        assert_eq!(s.islands[0].t, 0.0);
+        assert!(s.part(bad).unwrap().val.is_finite());
         assert_eq!(s.islands[1].solve_status, Some(SolveStatus::Solved));
-        assert_eq!(s.pin_v(v, 0), 3.0);
+        assert!((s.pin_v(meter, 0) - 3.0).abs() < 1e-12);
+        assert!(s.part(meter).unwrap().av > 2.99);
+        let diagnostics = diagnostics::dynamic(&mut s, &project, &mut Faults::default(), &DynAcc::default(), false, 1.0, 0.0);
+        assert!(diagnostics.iter().any(|d| d.level == Level::Warn && d.msg == spec::INVALID_PARAMETERS_MESSAGE));
+    }
+}
+
+#[test]
+fn signed_dc_and_documented_fallbacks_remain_solvable() {
+    use circuit_core::{diagnostics::{self, Level}, spec};
+
+    let mut b = B::new();
+    let negative = b.add(Kind::Dc, 0.0, 0.0, Some("-3"));
+    let zero = b.add(Kind::Dc, 200.0, 0.0, Some("0"));
+    let fallback = b.add(Kind::R, 400.0, 0.0, Some("0"));
+    b.add(Kind::Gnd, 0.0, 40.0, None);
+    b.add(Kind::Gnd, 200.0, 40.0, None);
+    let project = b.proj();
+    let mut s = Sim::new(&project, 1.0);
+    s.advance_to(1e-3, None);
+    assert!(s.islands.iter().all(|i| i.solve_status == Some(SolveStatus::Solved)));
+    assert_eq!(s.pin_v(negative, 0), -3.0);
+    assert_eq!(s.pin_v(zero, 0), 0.0);
+    assert_eq!(s.part(fallback).unwrap().val, spec::FALLBACK_VALUE);
+    assert!(diagnostics::statics(&project, 1.0).iter()
+        .any(|d| d.level == Level::Warn && d.msg == spec::FALLBACK_MESSAGE));
+}
+
+#[test]
+fn nonfinite_solution_leaves_time_and_accepted_state_untouched() {
+    let mut b = B::new();
+    let source = b.add(Kind::Cs, 0.0, 0.0, Some("1e-9"));
+    let scope = b.add(Kind::Os, 200.0, 100.0, None);
+    let g = b.add(Kind::Gnd, 40.0, 0.0, None);
+    b.conn(source, 0, scope, 0);
+    b.conn(source, 1, g, 0);
+    b.conn(scope, 1, g, 0);
+    let mut s = Sim::new(&b.proj(), 1.0);
+    assert_eq!(s.islands[0].step(), SolveStatus::Solved);
+    let time = s.islands[0].t;
+    let voltage = s.pin_v(source, 0);
+    let scope_time = s.part(scope).unwrap().nt;
+    assert_eq!(voltage, 1.0);
+
+    // The stamp is within range, but dividing it by the ground conductance overflows.
+    s.part_mut(source).unwrap().val = 5e299;
+    assert_eq!(s.islands[0].step(), SolveStatus::InvalidParameters);
+    assert_eq!(s.islands[0].t, time);
+    assert_eq!(s.pin_v(source, 0), voltage);
+    assert_eq!(s.part(scope).unwrap().nt, scope_time);
+}
+
+#[test]
+fn rejects_overflowing_device_updates_without_committing_the_step() {
+    for (kind, bad_value) in [(Kind::Mo, 1e-320), (Kind::Vm, 1e160)] {
+        let mut b = B::new();
+        let source = b.add(Kind::Dc, 0.0, 0.0, Some("3"));
+        let cap = b.add(Kind::C, 200.0, 120.0, Some("1u"));
+        let device = b.add(kind, 400.0, 240.0, None);
+        let ground = b.add(Kind::Gnd, 0.0, 40.0, None);
+        b.conn(source, 0, cap, 0);
+        b.conn(source, 0, device, 0);
+        b.conn(cap, 1, ground, 0);
+        b.conn(device, 1, ground, 0);
+
+        let mut s = Sim::new(&b.proj(), 1.0);
+        assert_eq!(s.islands[0].step(), SolveStatus::Solved);
+        let accepted_time = s.islands[0].t;
+        let accepted_current = s.source_current(source);
+        let prior = s.part(device).unwrap().clone();
+        if kind == Kind::Mo {
+            s.part_mut(device).unwrap().val = bad_value;
+            s.part_mut(source).unwrap().val = 5.0;
+        } else {
+            s.part_mut(source).unwrap().val = bad_value;
+        }
+        assert_eq!(s.islands[0].step(), SolveStatus::InvalidParameters, "{kind:?}");
+        assert_eq!(s.islands[0].t, accepted_time);
+        assert_eq!(s.pin_v(source, 0), 3.0);
+        assert_eq!(s.source_current(source), accepted_current);
+        assert_eq!(s.part(cap).unwrap().vp, 3.0);
+        let device = s.part(device).unwrap();
+        assert_eq!([device.w, device.ang, device.av, device.sq], [prior.w, prior.ang, prior.av, prior.sq]);
+    }
+}
+
+#[test]
+fn rejects_rhs_total_at_or_above_max_ratio() {
+    let mut b = B::new();
+    let a = b.add(Kind::Cs, 0.0, 0.0, Some("1"));
+    let d = b.add(Kind::Cs, 200.0, 0.0, Some("1"));
+    let load = b.add(Kind::R, 400.0, 120.0, Some("1"));
+    let ground = b.add(Kind::Gnd, 0.0, 40.0, None);
+    b.conn(a, 0, d, 0);
+    b.conn(a, 0, load, 0);
+    b.conn(d, 1, ground, 0);
+    b.conn(load, 1, ground, 0);
+
+    let mut s = Sim::new(&b.proj(), 1.0);
+    assert_eq!(s.islands[0].step(), SolveStatus::Solved);
+    let time = s.islands[0].t;
+    let voltage = s.pin_v(load, 0);
+    for current in [5e299, 9e299] {
+        s.part_mut(a).unwrap().val = current;
+        s.part_mut(d).unwrap().val = current;
+        assert_eq!(s.islands[0].step(), SolveStatus::InvalidParameters);
+        assert_eq!(s.islands[0].t, time);
+        assert_eq!(s.pin_v(load, 0), voltage);
     }
 }
 

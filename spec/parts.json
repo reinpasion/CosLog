@@ -54,11 +54,15 @@
  },
  "solver": {
   "maxRatio": 1e300,
+  "fallbackValue": 1e-3,
+  "fallbackTurnsRatio": 1,
+  "fallbackFrequency": 50,
+  "fallbackMessage": "Using documented solver defaults for out-of-range component values, frequencies, or transformer coupling.",
   "groundConductance": 1e-9,
   "convergenceTolerance": 2e-5,
   "residualTolerance": 1e-12,
   "unsolvableMessage": "Circuit section has a singular matrix. Check for ideal voltage sources connected in parallel, in a loop, or across a short.",
-  "invalidParametersMessage": "Circuit section has a non-finite parameter or an out-of-range value, tolerance, or matrix coefficient."
+  "invalidParametersMessage": "Circuit section could not be solved because a parameter, tolerance result, matrix coefficient, or solution is non-finite or out of range."
  },
  "diagnostics": {
   "sourceShortCurrentA": 15,

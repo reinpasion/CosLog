@@ -55,6 +55,33 @@ const hasLiveValue=c=>['pot','ldr','ntc','sol'].includes(c.t);
 const validLiveValue=c=>c.f==null||validNumber(pv(c.f));
 const M64=(1n<<64n)-1n;
 function rnd64(seed,i){let z=(BigInt(seed)+BigInt(i+1)*0x9E3779B97F4A7C15n)&M64;z=((z^(z>>30n))*0xBF58476D1CE4E5B9n)&M64;z=((z^(z>>27n))*0x94D049BB133111EBn)&M64;z^=z>>31n;return Number(z>>11n)/2**52-1}
+function compileParameters(c,ci){
+ const parse=key=>{const value=pv(c[key]);return validNumber(value)?value:undefined};
+ c.invalidParams=(SX[c.t]||[]).some(([key,,,,options])=>{
+  // Live inputs are checked separately. Scope volts/div is a display setting.
+  const separate=key=='f'&&(hasLiveValue(c)||c.t=='os');
+  return !options&&!separate&&c[key]!=null&&parse(key)===undefined;
+ });
+ c.invalidLive=hasLiveValue(c)&&!validLiveValue(c);
+ const v=parse('v'),f=parse('f'),p=parse('p'),dc=c.t=='dc',tr=c.t=='tr';
+ const {fallbackValue,fallbackTurnsRatio,fallbackFrequency}=SPEC.S;
+ const usesFrequency=['ac','sg','bz'].includes(c.t);
+ const couplingInRange=k=>k>0&&k<1;
+ c.usedFallback=(!dc&&v<=0)||(usesFrequency&&f<=0)||(tr&&p!==undefined&&!couplingInRange(p));
+ c.val=dc?(v??pv(T.dc.v)):v>0?v:tr?fallbackTurnsRatio:fallbackValue;
+ c.fr=f>0?f:fallbackFrequency;
+ c.pn=tr?(couplingInRange(p)?p:pv(SX.tr.find(param=>param[0]=='p')[3])):(p??0);
+ c.qn=parse('q')??0;c.sn=parse('s')??0;
+ if(SPEC.P[c.t].T&&c.pn>0&&!c.invalidParams){
+  const effective=c.val*(1+c.pn/100*rnd64(SEED,c.si??ci));
+  if(effective>0&&validNumber(effective))c.val=effective;
+  else c.invalidParams=true;
+ }
+ c.usedFallback=c.usedFallback&&!c.invalidParams;
+ if(c.t=='ldr'||c.t=='ntc'||c.t=='sol')rlive(c);
+ if(c.t=='pot')c.pp=Math.min(1,Math.max(0,(f??0)/100));
+ if(!c.init){c.init=1;if(c.t=='c')c.vp=c.qn;if(c.t=='l')c.ip=c.qn}
+}
 function build(){const uf=[],pm={},pts=[];
  const id=(a,b)=>{const k=a+','+b;if(pm[k]===undefined){pm[k]=uf.length;uf.push(uf.length);pts.push([a,b])}return pm[k]};
  const f=a=>{while(uf[a]!=a)a=uf[a]=uf[uf[a]];return a},u=(a,b)=>{uf[f(a)]=f(b)};
@@ -64,21 +91,15 @@ function build(){const uf=[],pm={},pts=[];
  const idx={};idx[f(g)]=0;N=1;let nv=0,q=0;
  comps.forEach((c,ci)=>{c.nd=c.id.map(i=>{const r=f(i);if(idx[r]===undefined)idx[r]=N++;return idx[r]});
   c.na=c.nd[0];c.nb=c.nd[1];c.nc=c.nd[2];c.ne=c.nd[3];
-  // Live inputs are checked separately. Scope volts/div is a display setting.
-  c.invalidParams=(SX[c.t]||[]).some(([key,,,,options])=>{
-   const separate=key=='f'&&(hasLiveValue(c)||c.t=='os');
-   return !options&&!separate&&c[key]!=null&&!validNumber(pv(c[key]));
-  });
-  c.invalidLive=hasLiveValue(c)&&!validLiveValue(c);
-  c.val=pv(c.v);if(!(c.val>0)&&c.t!='dc')c.val=c.t=='tr'?1:1e-3;c.fr=pv(c.f);if(!(c.fr>0))c.fr=50;c.pn=pv(c.p)||0;c.qn=pv(c.q)||0;c.sn=pv(c.s)||0;c.rnd=rnd64(SEED,c.si!==undefined?c.si:ci);if('rcl'.includes(c.t)&&c.pn>0)c.val*=1+c.pn/100*c.rnd;if(c.t=='ldr'||c.t=='ntc'||c.t=='sol')rlive(c);if(!c.init){c.init=1;if(c.t=='c')c.vp=validNumber(c.qn)?c.qn:0;if(c.t=='l')c.ip=validNumber(c.qn)?c.qn:0}
-  c.row=(c.t=='dc'||c.t=='ac'||c.t=='sg')?nv++:-1;if(NL.includes(c.t))q=1;if(c.t=='pot')c.pp=Math.min(1,Math.max(0,(pv(c.f)||0)/100));if(c.t=='os'&&!c.ta){c.ta=new Float32Array(NS);c.tb=new Float32Array(NS);c.ti=NS;c.wt=0;c.py=0;c.tl=0}});
+  compileParameters(c,ci);
+  c.row=(c.t=='dc'||c.t=='ac'||c.t=='sg')?nv++:-1;if(NL.includes(c.t))q=1;if(c.t=='os'&&!c.ta){c.ta=new Float32Array(NS);c.tb=new Float32Array(NS);c.ti=NS;c.wt=0;c.py=0;c.tl=0}});
  wires.forEach(w=>{const r=idx[f(w.a)];w.nd=r===undefined?-1:r});const gs=groupize(),dt=gs.length?Math.min(...gs.map(g=>g.dt)):1e-4*qs;
  // Rejected and catching-up islands resume from their last accepted step.
  if(run&&net)for(const g of gs){
   const old=farm.gs[g.id];
   if(old&&(rejected(old.status)||old.t<net.t)&&old.comps.length===g.comps.length&&old.comps.every((c,i)=>c===g.comps[i])
       &&old.gn.length===g.gn.length&&old.gn.every((n,i)=>n===g.gn[i])){
-   g.status=old.status;g.t=old.t;g.x=old.x;g.md=old.md;
+   g.status=old.status;g.t=old.t;g.x=old.x;g.md=old.md;g.acceptedSteps=old.acceptedSteps;
   }
  }
  net={fail:0,lag:0,mv:0,md:0,bn:0,dt,q,t:net?net.t:0};farm.gs=gs;farmInv();hasG=comps.some(c=>c.t=='gnd');ds=statics();if(!run)dd=[];render();jn=junc()}
@@ -91,7 +112,7 @@ function Engine(post){
 const{NS,LC,SF,NL,solver,status}=SIMK,PI=Math.PI;
 const {solved,unsolvable,invalidParameters,notConverged}=status;
 const {groundConductance,convergenceTolerance,residualTolerance}=solver;
-let N,m,A,z,x,xp,V,trialX,trialV,workA,workZ,comps,net,roots,sc=0,groups=[],gmap={};
+let N,m,A,z,x,xp,V,trialX,trialV,workA,workZ,comps,net,roots,steps=0,groups=[],gmap={};
 const active=[],pivots=[];
 // Matrix entries use flat indices, followed by RHS entries.
 const stamps=[],currents=[];
@@ -187,13 +208,15 @@ function assemble(dt,nextT){
  let count=0;
  for(let i=0;i<m;i++)if(active[i]>=0)active[count++]=i;
  active.length=count;
- A.fill(0);z.fill(0);
- for(let i=0;i<N-1;i++)A[i*m+i]=groundConductance;
+ workA.fill(0);workZ.fill(0);
+ for(let i=0;i<N-1;i++)workA[i*m+i]=groundConductance;
  for(let i=0;i<stamps.length;i+=2){
   const index=stamps[i],value=stamps[i+1];
-  if(index<A.length)A[index]+=value;
-  else z[index-A.length]+=value;
+  if(index<A.length)workA[index]+=value;
+  else workZ[index-A.length]+=value;
  }
+ if(!workA.every(validNumber)||!workZ.every(validNumber))return invalidParameters;
+ A.set(workA);z.set(workZ);
  return solved;
 }
 function stamp(c,dt,nextT){const a=c.na,b=c.nb,d=c.nc,e=c.ne,v=c.val;switch(c.t){
@@ -250,39 +273,73 @@ function step(){
  net.status=solveStep(dt,nextT);
  if(net.status!==solved)return net.status;
 
+ // Scope buffers are shared by the shallow copies. Defer their writes until commit.
+ const candidates=[],samples=[];
+ const samplePeaks=((net.acceptedSteps+1)&3)===0;
+ let current=0;
+ for(const committed of comps){
+  const candidate={...committed};
+  if(currents[current]===committed){candidate.cur=currents[current+1];current+=2}
+  if(!postDevice(candidate,dt,nextT,samples,samplePeaks))return net.status=invalidParameters;
+  candidates.push(candidate);
+ }
+
  net.t=nextT;
- sc++;
  x.set(trialX);V.set(trialV);
- for(let i=0;i<currents.length;i+=2)currents[i].cur=currents[i+1];
+ for(let i=0;i<comps.length;i++)Object.assign(comps[i],candidates[i]);
+ for(const [c,i,a,b] of samples){c.ta[i]=a;c.tb[i]=b}
  for(let n=1;n<N;n++)if(Math.abs(V[n])>net.mv){net.mv=Math.abs(V[n]);net.mn=n}
- const k=net.k;for(const c of comps){const a=c.na,b=c.nb,d=c.nc,e=c.ne,v=V[a]-V[b];
-  if(c.t=='c')c.vp=v;else if(c.t=='l')c.ip+=dt/c.val*v;else if(c.t=='tr'){const v2=V[d]-V[e];c.ip+=c.g[0]*v+c.g[1]*v2;c.is+=c.g[1]*v+c.g[2]*v2}
-  else if(c.t=='vm'||c.t=='am'||c.t=='om'||c.t=='lg'){const r=c.t=='vm'?v:c.t=='lg'?V[a]:v*1e3;c.av=c.av*k+r*(1-k);c.sq=c.sq*k+r*r*(1-k)}
-  if(c.t=='lamp')c.gl=(c.gl||0)*k+Math.min(1,v*v/c.val/(c.pn>0?c.pn:.5))*(1-k);else if(c.t=='ctr'){const ck=V[a]>c.val/2;if(V[b]>c.val/2)c.cnt=0;else if(ck&&!c.pc)c.cnt=((c.cnt|0)+1)&15;c.pc=ck}else if(c.t=='jk'||c.t=='srf'||c.t=='tf'){const n=c.nd,h=i=>V[n[i]]>c.val/2,ck=h(1);if(ck&&!c.pc){const a1=h(0),a2=h(2);if(c.t=='tf'){if(a1)c.st=c.st?0:1}else if(c.t=='jk'){if(a1&&a2)c.st=c.st?0:1;else if(a1)c.st=1;else if(a2)c.st=0}else{if(a1&&!a2)c.st=1;else if(a2&&!a1)c.st=0}}c.pc=ck}
-  else if(c.t=='tm'){const n=c.nd,g=V[n[1]],vc=V[n[7]]-g,t1=V[n[2]]-g,t2=V[n[3]]-g;if(V[n[0]]-g<1.5||V[n[6]]-g<.7)c.qs=0;else{if(t2>vc)c.qs=0;if(t1<vc/2)c.qs=1}}else if(c.t=='bz')c.bv=(c.bv||0)*k+Math.abs(v)*(1-k);else if(c.t=='dff'){const ck=V[b]>c.val/2;if(ck&&!c.pc)c.st=V[a]>c.val/2?1:0;c.pc=ck}else if(c.t=='fu'&&!c.bl){const i=v*100;c.ht=Math.max(0,(c.ht||0)+dt*((i/c.val)**2-1)*20);if(c.ht>1)c.bl=1}else if(c.t=='rl'){const av=Math.abs(v);if(av>c.val)c.on=1;else if(av<c.val*.4)c.on=0}
-  else if(c.t=='mo'){const K=c.val/300;c.w+=dt*((v-K*c.w)/(c.pn>0?c.pn:2)/(.165*K)-.303*c.w);c.ang+=c.w*dt*.05}else if(c.t=='led')c.gl=(c.gl||0)*k+Math.min(1,Math.max(0,c.cur||0)/.01)*(1-k);
-  else if(c.t=='os'&&net.t>=c.nt){c.nt=Math.max(c.nt+c.iv,net.t);const y=V[a];if(c.ti>=NS){c.wt++;if((c.py<=c.tl&&y>c.tl)||c.wt>NS*2){c.ti=0;c.wt=0}}if(c.ti<NS){c.ta[c.ti]=y;c.tb[c.ti]=V[b];c.ti++}c.py=y}
-  if(!(sc&3))pk(c,v)}
+ net.acceptedSteps++;steps++;
  return solved;
+}
+const postFields=['vp','ip','is','av','sq','gl','bv','ht','w','ang','cur','pi','pv','ia','pw',
+ 'nt','py','ti','wt','cnt','pc','st','qs','on','bl'];
+function postDevice(c,dt,nextT,samples,samplePeaks){
+ const k=net.k,a=c.na,b=c.nb,d=c.nc,e=c.ne,v=trialV[a]-trialV[b];
+  if(c.t=='c')c.vp=v;else if(c.t=='l')c.ip+=dt/c.val*v;else if(c.t=='tr'){const v2=trialV[d]-trialV[e];c.ip+=c.g[0]*v+c.g[1]*v2;c.is+=c.g[1]*v+c.g[2]*v2}
+  else if(c.t=='vm'||c.t=='am'||c.t=='om'||c.t=='lg'){const r=c.t=='vm'?v:c.t=='lg'?trialV[a]:v*1e3;c.av=c.av*k+r*(1-k);c.sq=c.sq*k+r*r*(1-k)}
+  if(c.t=='lamp')c.gl=(c.gl||0)*k+Math.min(1,v*v/c.val/(c.pn>0?c.pn:.5))*(1-k);else if(c.t=='ctr'){const ck=trialV[a]>c.val/2;if(trialV[b]>c.val/2)c.cnt=0;else if(ck&&!c.pc)c.cnt=((c.cnt|0)+1)&15;c.pc=ck}else if(c.t=='jk'||c.t=='srf'||c.t=='tf'){const n=c.nd,h=i=>trialV[n[i]]>c.val/2,ck=h(1);if(ck&&!c.pc){const a1=h(0),a2=h(2);if(c.t=='tf'){if(a1)c.st=c.st?0:1}else if(c.t=='jk'){if(a1&&a2)c.st=c.st?0:1;else if(a1)c.st=1;else if(a2)c.st=0}else{if(a1&&!a2)c.st=1;else if(a2&&!a1)c.st=0}}c.pc=ck}
+  else if(c.t=='tm'){const n=c.nd,g=trialV[n[1]],vc=trialV[n[7]]-g,t1=trialV[n[2]]-g,t2=trialV[n[3]]-g;if(trialV[n[0]]-g<1.5||trialV[n[6]]-g<.7)c.qs=0;else{if(t2>vc)c.qs=0;if(t1<vc/2)c.qs=1}}else if(c.t=='bz')c.bv=(c.bv||0)*k+Math.abs(v)*(1-k);else if(c.t=='dff'){const ck=trialV[b]>c.val/2;if(ck&&!c.pc)c.st=trialV[a]>c.val/2?1:0;c.pc=ck}else if(c.t=='fu'&&!c.bl){const i=v*100;c.ht=Math.max(0,(c.ht||0)+dt*((i/c.val)**2-1)*20);if(c.ht>1)c.bl=1}else if(c.t=='rl'){const av=Math.abs(v);if(av>c.val)c.on=1;else if(av<c.val*.4)c.on=0}
+  else if(c.t=='mo'){const K=c.val/300;c.w+=dt*((v-K*c.w)/(c.pn>0?c.pn:2)/(.165*K)-.303*c.w);c.ang+=c.w*dt*.05}else if(c.t=='led')c.gl=(c.gl||0)*k+Math.min(1,Math.max(0,c.cur||0)/.01)*(1-k);
+  else if(c.t=='os'&&nextT>=c.nt){c.nt=Math.max(c.nt+c.iv,nextT);const y=trialV[a];if(c.ti>=NS){c.wt++;if((c.py<=c.tl&&y>c.tl)||c.wt>NS*2){c.ti=0;c.wt=0}}
+   if(c.ti<NS){
+    const aSample=Math.fround(y),bSample=Math.fround(trialV[b]);
+    if(!Number.isFinite(aSample)||!Number.isFinite(bSample))return false;
+    samples.push([c,c.ti++,aSample,bSample]);
+   }
+   c.py=y;
+  }
+ if(samplePeaks)pk(c,v);
+ return postFields.every(key=>c[key]===undefined||typeof c[key]==='boolean'||Number.isFinite(c[key]));
 }
 function pk(c,v){const t=c.t,av=v<0?-v:v;let i=0,p=0,vm=av;
  if(t=='r'||t=='lamp'){i=av/c.val;p=av*i}else if(t=='c'){}else if(t=='l')i=Math.abs(c.ip);else if(t=='tr')i=Math.max(Math.abs(c.ip),Math.abs(c.is));
  else if(t=='d'||t=='sd'||t=='led'||t=='zd'){i=Math.abs(c.cur||0);p=av*i;vm=v<0?av:0}
- else if(t=='npn'||t=='pnp'||t=='nm'||t=='pm'){vm=Math.abs(V[c.nb]-V[c.nc]);i=Math.abs(c.cur||0);p=vm*i}
- else if(c.row>=0)i=Math.abs(x[N-1+c.row]);else if(t=='am')i=av*1e3;else return;
+ else if(t=='npn'||t=='pnp'||t=='nm'||t=='pm'){vm=Math.abs(trialV[c.nb]-trialV[c.nc]);i=Math.abs(c.cur||0);p=vm*i}
+ else if(c.row>=0)i=Math.abs(trialX[N-1+c.row]);else if(t=='am')i=av*1e3;else return;
  if(i>(c.pi||0))c.pi=i;c.ia=(c.ia||0)*net.kp+i*(1-net.kp);if(vm>(c.pv||0))c.pv=vm;c.pw=(c.pw||0)*net.kp+p*(1-net.kp)}
 function wv(k,p,d){return k=='square'?(p<d?1:-1):k=='triangle'?(p<.5?4*p-1:3-4*p):k=='sawtooth'?2*p-1:Math.sin(2*PI*p)}
 
 function setup(P){const cs=P.comps;let nv=0;
  cs.forEach(c=>{c.na=c.nd[0];c.nb=c.nd[1];c.nc=c.nd[2];c.ne=c.nd[3];c.row=(c.t=='dc'||c.t=='ac'||c.t=='sg')?nv++:-1});
  const dt=P.dt,M=P.N-1+nv;
- cs.forEach(c=>{if(c.t=='os'){c.iv=Math.max(dt,c.val*10/NS);c.nt=0}if(c.t=='tr'){const n=c.val,L2=1/(n*n),Mu=(c.pn>0&&c.pn<1?c.pn:.995)*Math.sqrt(L2),d=L2-Mu*Mu;c.g=[dt*L2/d,-dt*Mu/d,dt/d]}});
+ for(const c of cs){
+  if(c.t=='os'){c.iv=Math.max(dt,c.val*10/NS);c.nt=0}
+  if(c.t!='tr'||!validParameters(c))continue;
+  // The diagonal conductances are in the ratio turns squared.
+  const turns=c.val,span=Math.max(turns,1/turns);
+  if(!validNumber(span*span)){c.invalidParams=true;continue}
+  const primary=dt/(1-c.pn*c.pn),secondary=primary*turns;
+  const g=[primary,-secondary*c.pn,secondary*turns];
+  if(g.every(validNumber))c.g=g;
+  else c.invalidParams=true;
+ }
  const x=new Float64Array(M),V=new Float64Array(P.N);
  if(P.x){x.set(P.x);V.set(x.subarray(0,P.N-1),1)}
  return{id:P.gid,comps:cs,gn:P.gn,N:P.N,m:M,roots:new Int32Array(P.N),A:new Float64Array(M*M),z:new Float64Array(M),
   x,xp:new Float64Array(M),V,trialX:new Float64Array(M),trialV:new Float64Array(P.N),
   workA:new Float64Array(M*M),workZ:new Float64Array(M),
-  net:{status:P.status,fail:0,lag:0,mv:0,md:P.md??0,mn:0,dt,q:P.q,k:Math.exp(-dt/.04),kp:Math.exp(-4*dt/.3),t:P.t}}}
+  net:{status:P.status,acceptedSteps:P.acceptedSteps??0,fail:0,lag:0,mv:0,md:P.md??0,mn:0,dt,q:P.q,k:Math.exp(-dt/.04),kp:Math.exp(-4*dt/.3),t:P.t}}}
 function use(G){comps=G.comps;N=G.N;m=G.m;roots=G.roots;A=G.A;z=G.z;x=G.x;xp=G.xp;V=G.V;net=G.net;
  trialX=G.trialX;trialV=G.trialV;workA=G.workA;workZ=G.workZ}
 function pack(G,scan,progressed,catchingUp){const n=SF.length,cs=G.comps,a=new Float64Array(cs.length*n),sp=[];
@@ -290,12 +347,12 @@ function pack(G,scan,progressed,catchingUp){const n=SF.length,cs=G.comps,a=new F
   for(let j=0;j<n;j++){const k=SF[j];a[o+j]=k=='ix'?(c.row>=0?x[N-1+c.row]:0):(+c[k]||0)}
   if(c.t=='os'){if(progressed){let m1=1e9,x1=-1e9;for(let q=0;q<NS;q++){const p=c.ta[q];if(p<m1)m1=p;if(p>x1)x1=p}c.tl=x1-m1>1e-3?(x1+m1)/2:0}sp.push([i,c.ta,c.tb])}
   if(scan)c.pi=c.pv=0}
- return{gid:G.id,t:net.t,status:net.status,md:net.md,x:catchingUp||rejected(net.status)?x.slice():null,a,sp}}
+ return{gid:G.id,t:net.t,status:net.status,acceptedSteps:net.acceptedSteps,md:net.md,x:catchingUp||rejected(net.status)?x.slice():null,a,sp}}
 return function(msg){
  if(msg.k=='load'){groups=msg.groups.map(setup);gmap={};groups.forEach(G=>gmap[G.id]=G)}
  else if(msg.k=='stop'){groups=[];gmap={}}
  else if(msg.k=='poke'){const G=gmap[msg.gid];if(G){const c=G.comps[msg.li];for(const k in msg.d)if(msg.d[k]!==undefined)c[k]=msg.d[k]}}
- else if(msg.k=='adv'){const t0=performance.now(),s0=sc,out=[];let lag=0,fail=0,md=0,mv=0,bn=0;
+ else if(msg.k=='adv'){const t0=performance.now(),s0=steps,out=[];let lag=0,fail=0,md=0,mv=0,bn=0;
   for(const G of groups){use(G);const tg=msg.tg,start=net.t;let i=0;
    // Keep the snapshot if the island started off the clock, even if it recovers in this batch.
    const catchingUp=rejected(net.status)||start<msg.clock;
@@ -307,7 +364,7 @@ return function(msg){
    if(net.fail){fail+=net.fail;md=net.md;net.fail=0}
    if(net.mv>mv){mv=net.mv;bn=G.gn[net.mn]|0}
    out.push(pack(G,msg.sc,net.t!==start,catchingUp));if(msg.sc)net.mv=0}
-  post({k:'res',gen:msg.gen,g:out,busy:performance.now()-t0,steps:sc-s0,lag,fail,md,mv,bn})}}}
+  post({k:'res',gen:msg.gen,g:out,busy:performance.now()-t0,steps:steps-s0,lag,fail,md,mv,bn})}}}
 
 /* ---------- farm: cuts the circuit into sections and spreads them over the CPU cores ---------- */
 const WBUD=30;
@@ -333,7 +390,7 @@ function farmFail(e){if(farm.mode!='worker')return;farm.mode='inline';farm.note=
 function farmSpawn(n){try{if(!farm.url)farm.url=URL.createObjectURL(new Blob(['const SIMK='+JSON.stringify(SIMK)+';'+rejected+';'+validNumber+';'+validParameters+';const E=('+Engine+')(function(m){self.postMessage(m)});self.onmessage=function(e){E(e.data)};'],{type:'text/javascript'}));
  while(farm.ws.length<n){const w=new Worker(farm.url);w.onmessage=e=>onRes(e.data);w.onerror=e=>{if(e&&e.preventDefault)e.preventDefault();farmFail(e&&e.message)};farm.ws.push(w)}}catch(e){farmFail(e&&e.message)}}
 function farmPayload(g){const preserve=rejected(g.status)||g.t<net.t;
- return{gid:g.id,N:g.N,dt:g.dt,q:g.q,t:preserve?g.t:net.t,status:g.status??null,x:preserve?g.x:null,md:g.md,gn:g.gn,comps:g.comps.map(c=>{const r=Object.assign({},c);r.nd=c.nd.map(k=>k?g.loc.get(k):0);r.ft=0;r.sel=0;return r})}}
+ return{gid:g.id,N:g.N,dt:g.dt,q:g.q,t:preserve?g.t:net.t,status:g.status??null,acceptedSteps:preserve?g.acceptedSteps:0,x:preserve?g.x:null,md:g.md,gn:g.gn,comps:g.comps.map(c=>{const r=Object.assign({},c);r.nd=c.nd.map(k=>k?g.loc.get(k):0);r.ft=0;r.sel=0;return r})}}
 function farmLoad(){farm.gen++;farm.pend=0;const gs=farm.gs;farm.act=[];
  if(!gs.length){farm.dirty=0;return}
  if(farm.mode=='worker')farmSpawn(nwFor(gs.length));
@@ -353,7 +410,7 @@ function farmPump(){if(farm.dirty)farmLoad();if(!farm.gs.length)return;const now
  farm.act.forEach(a=>{if(gen==farm.gen)a.send({k:'adv',gen,clock,tg,bud,sc:sf})});
  if(farm.mode!='worker')bz+=performance.now()-now}
 function onRes(m){if(m.gen!==farm.gen)return;const r0=performance.now(),n=SF.length;farm.alive=1;
- for(const r of m.g){const g=farm.gs[r.gid];if(!g)continue;g.status=r.status;g.t=r.t;g.x=r.x;g.md=r.md;const a=r.a;
+ for(const r of m.g){const g=farm.gs[r.gid];if(!g)continue;g.status=r.status;g.t=r.t;g.x=r.x;g.md=r.md;g.acceptedSteps=r.acceptedSteps;const a=r.a;
   g.comps.forEach((c,i)=>{const o=i*n;for(let j=0;j<n;j++){const k=SF[j];if(k=='on'&&c.t!='rl')continue;c[k]=a[o+j]}});
   r.sp.forEach(s=>{const c=g.comps[s[0]];c.ta.set(s[1]);c.tb.set(s[2])})}
  farm.rl|=m.lag;net.fail+=m.fail;if(m.fail)net.md=m.md;if(m.mv>net.mv){net.mv=m.mv;net.bn=m.bn}sc+=m.steps;farm.wb+=m.busy;
@@ -520,6 +577,7 @@ function isConn(q){return comps.some(c=>pins(c).some(p=>p[0]==q[0]&&p[1]==q[1]))
 function statics(){const o=[],nm=c=>c.n||c.t,deg=new Int32Array(N),uf=Array.from({length:N},(_,i)=>i),f=a=>{while(uf[a]!=a)a=uf[a]=uf[uf[a]];return a},u=(a,b)=>{uf[f(a)]=f(b)};
  if(!comps.length)return[['i',M('empty')]];
  if(!hasG)o.push(['e',M('noGround')]);
+ if(comps.some(c=>c.usedFallback))o.push(['w',SPEC.S.fallbackMessage]);
  comps.forEach(c=>{const n=c.nd,t=c.t;n.forEach(k=>deg[k]++);if(c.row>=0&&n[0]==n[1])o.push(['e',M('shortedTerminals',{name:nm(c)})]);
   jr(c,'d',u)});
  const dang=[],fl=[];comps.forEach(c=>{if(c.t!='gnd'&&c.t!='lg')c.nd.forEach((k,i)=>{if(k&&deg[k]==1&&!opt(c,i))dang.push(nm(c)+' pin '+(i+1))});if(c.t!='gnd')c.nd.forEach(k=>{if(k&&f(k)!=f(0)&&!fl.includes(nm(c)))fl.push(nm(c))})});
@@ -595,7 +653,15 @@ function drawF(){const now=performance.now(),pl=run&&!pz?.5+.5*Math.sin(now/170)
  for(const c of comps){const f=c.ft;if(!f||(f.t<=now&&run&&!pz))continue;const b=bbox(c),cl=f.l=='e'?'#ff3b30':'#ff9f0a';cx.strokeStyle=cl;cx.lineWidth=2;cx.globalAlpha=.4+.6*pl;cx.setLineDash([6,4]);cx.strokeRect(b[0]+4,b[1]+4,b[2]-b[0]-8,b[3]-b[1]-8);cx.setLineDash([]);
   if(f.pin!==undefined){const p=pins(c)[f.pin];cx.beginPath();cx.arc(p[0],p[1],8,0,2*PI);cx.stroke()}cx.globalAlpha=1;
   cx.font='bold 10px system-ui';cx.textAlign='left';const s=(f.l=='e'?'\u2716 ':'\u26a0 ')+f.m.slice(0,44),w=cx.measureText(s).width;cx.fillStyle=cl;cx.fillRect(b[2]+2,b[1]-1,w+8,15);cx.fillStyle='#fff';cx.fillText(s,b[2]+6,b[1]+10)}}
-function rlive(c){if(c.t=='sol'){c.pp=Math.min(1,Math.max(0,(pv(c.f)||0)/100));return}if(c.t=='ldr'){const L=Math.min(1,Math.max(0,(pv(c.f)||0)/100));c.rv=Math.max(1,200+(c.val-200)*(1-L)*(1-L))}else{const T=(pv(c.f)||25)+273.15;c.rv=Math.max(1,c.val*Math.exp(3950*(1/T-1/298.15)))}}
+function rlive(c){
+ const parsed=pv(c.f),value=validNumber(parsed)?parsed:0;
+ if(c.t=='sol'){c.pp=Math.min(1,Math.max(0,value/100));return}
+ if(c.t=='ldr'){
+  const L=Math.min(1,Math.max(0,value/100));c.rv=Math.max(1,200+(c.val-200)*(1-L)*(1-L));
+ }else{
+  const T=(value||25)+273.15;c.rv=Math.max(1,c.val*Math.exp(3950*(1/T-1/298.15)));
+ }
+}
 function junc(){const d={},add=(x,y,n)=>{const k=x+','+y;d[k]=(d[k]||0)+n};
  const ws=wires.filter(w=>w.x1!=w.x2||w.y1!=w.y2);ws.forEach(w=>{add(w.x1,w.y1,1);add(w.x2,w.y2,1)});comps.forEach(c=>pins(c).forEach(p=>add(p[0],p[1],1)));
  const pts=Object.keys(d).map(k=>k.split(',').map(Number));

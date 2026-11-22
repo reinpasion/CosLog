@@ -108,7 +108,7 @@ A component's display name is `n` when `n` is a non-empty string, otherwise the 
 
 ## 7. Parameter text
 
-Numbers in `v f p q s` use engineering notation: an optional sign, digits with an optional decimal point and exponent, then an optional suffix `p n u µ m k M meg g G` (case-insensitive except that `M` alone and `meg` mean 1e6). Any other trailing letter (such as `V` or `Hz`) is ignored (multiplier 1). Text that does not parse falls back to the part's documented fallback (for example 1e-3 for most values, 1 for transformers, 50 Hz for frequency). Both editions use the same parser, tested with the golden circuits.
+Numbers in `v f p q s` use engineering notation: an optional sign, digits with an optional decimal point and exponent, then an optional suffix `p n u µ m k M meg g G` (case-insensitive except that `M` alone and `meg` mean 1e6). Any other trailing letter (such as `V` or `Hz`) is ignored (multiplier 1). Explicit non-finite or unparseable numerical parameters fail validation for the affected circuit section. Finite nonpositive component values that require a positive value use the documented solver fallback (1e-3 for most values, 1 for transformer turns ratios). Nonpositive frequencies use 50 Hz, and transformer coupling outside the open interval (0, 1) uses the part default. These substitutions emit a warning. DC voltages may be signed or zero. Both editions use the same parser, tested with the golden circuits.
 
 ## 8. Written form
 

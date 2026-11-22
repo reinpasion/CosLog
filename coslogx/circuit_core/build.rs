@@ -79,10 +79,10 @@ fn gen_spec(spec: &Value, bytes: &[u8]) -> String {
     }
     writeln!(o, "];").unwrap();
     let solver = &spec["solver"];
-    for (name, key) in [("MAX_RATIO", "maxRatio"), ("GROUND_CONDUCTANCE", "groundConductance"), ("CONVERGENCE_TOLERANCE", "convergenceTolerance"), ("RESIDUAL_TOLERANCE", "residualTolerance")] {
+    for (name, key) in [("MAX_RATIO", "maxRatio"), ("GROUND_CONDUCTANCE", "groundConductance"), ("CONVERGENCE_TOLERANCE", "convergenceTolerance"), ("RESIDUAL_TOLERANCE", "residualTolerance"), ("FALLBACK_VALUE", "fallbackValue"), ("FALLBACK_TURNS_RATIO", "fallbackTurnsRatio"), ("FALLBACK_FREQUENCY", "fallbackFrequency")] {
         writeln!(o, "pub const {name}: f64 = {};", f(num(&solver[key]))).unwrap();
     }
-    for (name, key) in [("UNSOLVABLE_MESSAGE", "unsolvableMessage"), ("INVALID_PARAMETERS_MESSAGE", "invalidParametersMessage")] {
+    for (name, key) in [("UNSOLVABLE_MESSAGE", "unsolvableMessage"), ("INVALID_PARAMETERS_MESSAGE", "invalidParametersMessage"), ("FALLBACK_MESSAGE", "fallbackMessage")] {
         writeln!(o, "pub const {name}: &str = {};", q(solver[key].as_str().unwrap())).unwrap();
     }
     writeln!(o, "pub const DEFAULT_TOLERANCE_SEED: u64 = {};", spec["tolerance"]["defaultSeed"].as_u64().unwrap()).unwrap();

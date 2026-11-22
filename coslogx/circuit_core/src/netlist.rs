@@ -19,7 +19,8 @@ pub struct Part {
     pub gnd: Vec<usize>,       // global node ids (kept for lookups/diagnostics)
     pub name: Option<String>,
     pub val: f64, pub fr: f64, pub pn: f64, pub qn: f64, pub sn: f64,
-    invalid_params: bool,
+    pub(crate) invalid_params: bool,
+    pub(crate) used_fallback: bool,
     pub(crate) invalid_live: bool,
     pub led_is: f64, pub wave: Wave,
     pub row: Option<usize>,    // voltage-source row (island-local)
@@ -55,7 +56,7 @@ impl Part {
         if !matches!(self.kind, Kind::Sol | Kind::Ldr | Kind::Ntc) { return; }
         let value = pv(f);
         self.invalid_live = !valid_number(value);
-        let nz = |d: f64| if value.is_nan() || value == 0.0 { d } else { value };
+        let nz = |d: f64| if self.invalid_live || value == 0.0 { d } else { value };
         match self.kind {
             Kind::Sol => self.pp = (nz(0.0) / 100.0).clamp(0.0, 1.0),
             Kind::Ldr => { let l = (nz(0.0) / 100.0).clamp(0.0, 1.0); self.rv = (200.0 + (self.val - 200.0) * (1.0 - l) * (1.0 - l)).max(1.0); }
@@ -66,8 +67,6 @@ impl Part {
 }
 
 pub(crate) fn valid_number(x: f64) -> bool { x.abs() < spec::MAX_RATIO }
-
-fn nzf(x: f64) -> f64 { if x.is_nan() { 0.0 } else { x } }
 
 fn led_is(p: &str) -> f64 {
     match p { "yellow" => 1e-19, "green" => 1e-20, "blue" => 1e-27, "white" => 1e-26, _ => 1e-18 }
@@ -84,23 +83,50 @@ pub fn rnd(seed: u64, i: usize) -> f64 {
 
 pub fn make_part(c: &Component, src: usize, nd: Vec<usize>, seed: u64) -> Part {
     let t = c.t;
-    let s = |o: &Option<String>| pv(o.as_deref().unwrap_or("undefined"));
-    let invalid_params = spec::part(t.code()).unwrap().params.iter().any(|p| {
+    let definition = spec::part(t.code()).unwrap();
+    let parse = |key| c.get(key).map(pv).filter(|&v| valid_number(v));
+    let mut invalid_params = definition.params.iter().any(|p| {
         // Live inputs are checked separately. Scope volts/div is a display setting.
         let separate = p.key == "f" && matches!(t, Kind::Pot | Kind::Ldr | Kind::Ntc | Kind::Sol | Kind::Os);
         p.options.is_empty() && !separate && c.get(p.key).is_some_and(|v| !valid_number(pv(v)))
     });
-    let mut val = s(&c.v);
-    if !(val > 0.0) && t != Kind::Dc { val = if t == Kind::Tr { 1.0 } else { 1e-3 }; }
-    let mut fr = s(&c.f);
-    if !(fr > 0.0) { fr = 50.0; }
-    let (pn, qn, sn) = (nzf(s(&c.p)), nzf(s(&c.q)), nzf(s(&c.s)));
-    if matches!(t, Kind::R | Kind::L | Kind::C) && pn > 0.0 { val *= 1.0 + pn / 100.0 * rnd(seed, c.si.unwrap_or(src)); }
+    let value = parse("v");
+    let frequency = parse("f");
+    let primary = parse("p");
+    let voltage_source = t == Kind::Dc;
+    let uses_frequency = matches!(t, Kind::Ac | Kind::Sg | Kind::Bz);
+    let coupling_in_range = |k: f64| k > 0.0 && k < 1.0;
+    let used_fallback = !invalid_params && (
+        (!voltage_source && value.is_some_and(|v| v <= 0.0))
+        || (uses_frequency && frequency.is_some_and(|f| f <= 0.0))
+        || (t == Kind::Tr && primary.is_some_and(|k| !coupling_in_range(k)))
+    );
+
+    let nominal = if voltage_source {
+        value.unwrap_or_else(|| pv(t.defaults().0.unwrap()))
+    } else {
+        value.filter(|&v| v > 0.0).unwrap_or(if t == Kind::Tr { spec::FALLBACK_TURNS_RATIO } else { spec::FALLBACK_VALUE })
+    };
+    let fr = frequency.filter(|&f| f > 0.0).unwrap_or(spec::FALLBACK_FREQUENCY);
+    let pn = if t == Kind::Tr {
+        primary.filter(|&k| coupling_in_range(k))
+            .unwrap_or_else(|| pv(definition.params.iter().find(|p| p.key == "p").unwrap().default.unwrap()))
+    } else { primary.unwrap_or(0.0) };
+    let (qn, sn) = (parse("q").unwrap_or(0.0), parse("s").unwrap_or(0.0));
+    let mut val = nominal;
+    if definition.tolerance && pn > 0.0 && !invalid_params {
+        let effective = nominal * (1.0 + pn / 100.0 * rnd(seed, c.si.unwrap_or(src)));
+        if effective > 0.0 && valid_number(effective) {
+            val = effective;
+        } else {
+            invalid_params = true;
+        }
+    }
     let wave = match c.k.as_deref() { Some("square") => Wave::Square, Some("triangle") => Wave::Triangle, Some("sawtooth") => Wave::Sawtooth, _ => Wave::Sine };
     let os = t == Kind::Os;
     let mut p = Part {
         kind: t, src, gnd: nd.clone(), nd, name: c.n.clone(), val, fr, pn, qn, sn,
-        invalid_params, invalid_live: false, led_is: led_is(c.p.as_deref().unwrap_or("red")), wave, row: None, g: [0.0; 3], iv: 0.0, nt: 0.0,
+        invalid_params, used_fallback: used_fallback && !invalid_params, invalid_live: false, led_is: led_is(c.p.as_deref().unwrap_or("red")), wave, row: None, g: [0.0; 3], iv: 0.0, nt: 0.0,
         on: c.on, pp: 0.0, rv: 0.0, vp: 0.0, ip: 0.0, is: 0.0, av: 0.0, sq: 0.0, gl: 0.0,
         cnt: 0, pc: false, st: false, qs: false, bv: 0.0, ht: 0.0, bl: false, w: 0.0, ang: 0.0, cur: 0.0,
         pi: 0.0, pv: 0.0, ia: 0.0, pw: 0.0,
@@ -110,8 +136,8 @@ pub fn make_part(c: &Component, src: usize, nd: Vec<usize>, seed: u64) -> Part {
     if t == Kind::C && valid_number(qn) { p.vp = qn; }
     if t == Kind::L && valid_number(qn) { p.ip = qn; }
     if t == Kind::Pot {
-        p.invalid_live = c.f.is_some() && !valid_number(s(&c.f));
-        p.pp = (nzf(s(&c.f)) / 100.0).clamp(0.0, 1.0);
+        p.invalid_live = c.f.is_some() && frequency.is_none();
+        p.pp = (frequency.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
     }
     if matches!(t, Kind::Ldr | Kind::Ntc | Kind::Sol) {
         p.rlive(c.f.as_deref().unwrap_or("undefined"));
