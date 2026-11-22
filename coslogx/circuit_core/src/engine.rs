@@ -3,11 +3,12 @@
 use crate::kind::Kind;
 use crate::netlist::*;
 use crate::project::Project;
+use crate::spec;
 use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::time::Instant;
 
-fn nz(x: f64) -> f64 { if x.is_nan() { 0.0 } else { x } }
+fn series_resistance(c: &Part) -> f64 { if c.kind == Kind::Dc { c.pn } else { c.sn } }
 fn wv(w: Wave, p: f64, d: f64) -> f64 {
     match w {
         Wave::Square => if p < d { 1.0 } else { -1.0 },
@@ -17,13 +18,29 @@ fn wv(w: Wave, p: f64, d: f64) -> f64 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolveStatus {
+    Solved,
+    Unsolvable,
+    InvalidParameters,
+    NotConverged,
+}
+
 pub struct Island {
     pub id: usize,
     pub parts: Vec<Part>,
     pub gn: Vec<usize>,
     pub n: usize, pub m: usize,
-    a: Vec<f64>, z: Vec<f64>, x: Vec<f64>, xp: Vec<f64>,
+    a: Vec<f64>, z: Vec<f64>, x: Vec<f64>,
+    work_a: Vec<f64>, work_z: Vec<f64>,
+    active: Vec<usize>, pivots: Vec<usize>,
+    trial_x: Vec<f64>, trial_v: Vec<f64>, xp: Vec<f64>,
+    // Matrix entries use flat indices, followed by RHS entries.
+    stamps: Vec<(usize, f64)>,
+    source_roots: Vec<usize>,
     pub v: Vec<f64>,
+    /// Status of the latest linear solve attempt. Readings retain the last accepted step.
+    pub solve_status: Option<SolveStatus>,
     pub t: f64, pub dt: f64, pub q: bool, pub cost: f64,
     kf: f64, kp: f64, sc: u64,
     pub fail: u32, pub lag: bool, pub mv: f64, pub mn: usize, pub md: f64,
@@ -46,64 +63,158 @@ impl Island {
             }
         }
         let m = s.n - 1 + s.nv;
-        Island { id, parts, gn: s.gn, n: s.n, m, a: vec![0.0; m * m], z: vec![0.0; m], x: vec![0.0; m], xp: vec![0.0; m],
+        Island { id, parts, gn: s.gn, n: s.n, m, a: vec![0.0; m * m], z: vec![0.0; m], x: vec![0.0; m],
+            work_a: vec![0.0; m * m], work_z: vec![0.0; m], active: Vec::with_capacity(m), pivots: Vec::with_capacity(m),
+            trial_x: vec![0.0; m], trial_v: vec![0.0; s.n], xp: vec![0.0; m],
+            stamps: Vec::new(), source_roots: vec![0; s.n], solve_status: None,
             v: vec![0.0; s.n], t, dt, q: s.q, cost: s.cost, kf: (-dt / 0.04).exp(), kp: (-4.0 * dt / 0.3).exp(), sc: 0,
             fail: 0, lag: false, mv: 0.0, mn: 0, md: 0.0 }
     }
 
     // ---- stamping primitives (index 0 = ground, skipped) ----
+    #[inline] fn matrix(&mut self, index: usize, value: f64) { self.stamps.push((index, value)); }
+    #[inline] fn rhs(&mut self, row: usize, value: f64) { self.stamps.push((self.a.len() + row, value)); }
     #[inline] fn s(&mut self, p: usize, q: usize, r: usize, s: usize, g: f64) {
         let m = self.m;
-        if p != 0 { if r != 0 { self.a[(p - 1) * m + r - 1] += g; } if s != 0 { self.a[(p - 1) * m + s - 1] -= g; } }
-        if q != 0 { if r != 0 { self.a[(q - 1) * m + r - 1] -= g; } if s != 0 { self.a[(q - 1) * m + s - 1] += g; } }
+        if p != 0 { if r != 0 { self.matrix((p - 1) * m + r - 1, g); } if s != 0 { self.matrix((p - 1) * m + s - 1, -g); } }
+        if q != 0 { if r != 0 { self.matrix((q - 1) * m + r - 1, -g); } if s != 0 { self.matrix((q - 1) * m + s - 1, g); } }
     }
     #[inline] fn g(&mut self, a: usize, b: usize, g: f64) { self.s(a, b, a, b, g) }
-    #[inline] fn i(&mut self, a: usize, b: usize, i: f64) { if a != 0 { self.z[a - 1] += i; } if b != 0 { self.z[b - 1] -= i; } }
+    #[inline] fn i(&mut self, a: usize, b: usize, i: f64) { if a != 0 { self.rhs(a - 1, i); } if b != 0 { self.rhs(b - 1, -i); } }
     /// Logic-style output: 50 ohm driver to `v` or 0.
     #[inline] fn drive(&mut self, o: usize, level: f64) { self.g(o, 0, 0.02); self.i(o, 0, 0.02 * level); }
     fn dst(&mut self, an: usize, ca: usize, is: f64, vt: f64) {
-        let v0 = (self.v[an] - self.v[ca]).min(vt * (100.0 / is).ln());
+        let v0 = (self.trial_v[an] - self.trial_v[ca]).min(vt * (100.0 / is).ln());
         let ef = (v0 / vt).exp(); let i0 = is * (ef - 1.0); let g = is / vt * ef;
         self.g(an, ca, g); self.i(an, ca, -(i0 - g * v0));
     }
     fn ts(&mut self, r: usize, b: usize, c: usize, e: usize, s: f64, q0: f64, qx: f64, qy: f64) {
         if r != 0 {
             let o = (r - 1) * self.m;
-            if b != 0 { self.a[o + b - 1] += qx + qy; }
-            if e != 0 { self.a[o + e - 1] -= qx; }
-            if c != 0 { self.a[o + c - 1] -= qy; }
-            self.z[r - 1] -= s * q0;
+            if b != 0 { self.matrix(o + b - 1, qx + qy); }
+            if e != 0 { self.matrix(o + e - 1, -qx); }
+            if c != 0 { self.matrix(o + c - 1, -qy); }
+            self.rhs(r - 1, -s * q0);
         }
     }
 
-    fn solve(&mut self) {
-        let m = self.m;
-        let (a, z, x) = (&mut self.a, &mut self.z, &mut self.x);
-        for i in 0..m {
-            let (mut p, mut mx) = (i, a[i * m + i].abs());
-            for r in i + 1..m { let v = a[r * m + i].abs(); if v > mx { mx = v; p = r; } }
-            if mx < 1e-30 { continue; }
-            if p != i { for k in i..m { a.swap(i * m + k, p * m + k); } z.swap(i, p); }
-            let d = a[i * m + i];
-            for r in i + 1..m {
-                let f = a[r * m + i] / d;
-                if f != 0.0 && f == f { for k in i..m { a[r * m + k] -= f * a[i * m + k]; } z[r] -= f * z[i]; }
+    fn solve(&mut self) -> SolveStatus {
+        let active = &self.active;
+        let n = active.len();
+        let (a, z) = (&mut self.work_a, &mut self.work_z);
+        if n == self.m {
+            a.copy_from_slice(&self.a);
+            z.copy_from_slice(&self.z);
+        } else {
+            for (r, &row) in active.iter().enumerate() {
+                for (c, &col) in active.iter().enumerate() {
+                    a[r * n + c] = self.a[row * self.m + col];
+                }
+                z[r] = self.z[row];
             }
         }
-        for i in (0..m).rev() {
-            let mut s = z[i];
-            for k in i + 1..m { s -= a[i * m + k] * x[k]; }
-            x[i] = if a[i * m + i] != 0.0 { s / a[i * m + i] } else { 0.0 };
+        self.pivots.clear();
+        for c in 0..n {
+            let r = self.pivots.len();
+            let (mut p, mut mx) = (r, 0.0);
+            for i in r..n {
+                let magnitude = a[i * n + c].abs();
+                if !magnitude.is_finite() { return SolveStatus::InvalidParameters; }
+                if magnitude > mx { mx = magnitude; p = i; }
+            }
+            if mx == 0.0 { continue; }
+            if p != r { for k in c..n { a.swap(r * n + k, p * n + k); } z.swap(r, p); }
+            let d = a[r * n + c];
+            for i in r + 1..n {
+                let f = a[i * n + c] / d;
+                if f != 0.0 {
+                    for k in c + 1..n { a[i * n + k] -= f * a[r * n + k]; }
+                    z[i] -= f * z[r];
+                }
+            }
+            self.pivots.push(c);
         }
+
+        // Keep free variables at zero, including the currents of omitted source branches.
+        let x = &mut self.trial_x;
+        x.fill(0.0);
+        for (r, &c) in self.pivots.iter().enumerate().rev() {
+            let mut value = z[r];
+            for k in c + 1..n { value -= a[r * n + k] * x[active[k]]; }
+            x[active[c]] = value / a[r * n + c];
+            if !x[active[c]].is_finite() { return SolveStatus::InvalidParameters; }
+        }
+
+        // Check every original equation, including omitted voltage constraints.
+        // Scale the bound per row by the RHS and the magnitudes of its terms.
+        for (r, &rhs) in self.z.iter().enumerate() {
+            let mut residual = -rhs;
+            let mut bound = spec::RESIDUAL_TOLERANCE * rhs.abs();
+            for (c, &value) in x.iter().enumerate() {
+                let term = self.a[r * self.m + c] * value;
+                residual += term;
+                bound += spec::RESIDUAL_TOLERANCE * term.abs();
+            }
+            if !residual.is_finite() || !bound.is_finite() { return SolveStatus::InvalidParameters; }
+            if residual.abs() > bound { return SolveStatus::Unsolvable; }
+        }
+        SolveStatus::Solved
     }
 
-    fn stamp(&mut self, c: &Part, dt: f64) {
+    fn assemble(&mut self, parts: &[Part], next_t: f64) -> SolveStatus {
+        self.stamps.clear();
+        let matrix_len = self.a.len();
+        let mut smallest = spec::GROUND_CONDUCTANCE;
+        let mut largest = smallest;
+        for c in parts {
+            if !c.valid_parameters() { return SolveStatus::InvalidParameters; }
+            let start = self.stamps.len();
+            self.stamp(c, self.dt, next_t);
+            for &(index, value) in &self.stamps[start..] {
+                let magnitude = value.abs();
+                if !valid_number(magnitude) { return SolveStatus::InvalidParameters; }
+                if index < matrix_len && magnitude != 0.0 {
+                    largest = largest.max(magnitude);
+                    // A reverse-biased junction can have a near-zero Newton slope.
+                    if !c.kind.nonlinear() { smallest = smallest.min(magnitude); }
+                }
+            }
+        }
+        if !valid_number(largest / smallest) { return SolveStatus::InvalidParameters; }
+
+        // In part order, retain the ideal sources that join distinct nodes of
+        // the source forest. Keep every row in the original system for the residual.
+        self.active.clear();
+        self.active.extend(0..self.m);
+        for (node, root) in self.source_roots.iter_mut().enumerate() { *root = node; }
+        for c in parts.iter().filter(|c| c.row.is_some() && series_resistance(c) == 0.0) {
+            let a = find(&mut self.source_roots, c.nd[0]);
+            let b = find(&mut self.source_roots, c.nd[1]);
+            if a == b {
+                self.active[self.n - 1 + c.row.unwrap()] = usize::MAX;
+            } else {
+                self.source_roots[a] = b;
+            }
+        }
+        self.active.retain(|&i| i != usize::MAX);
+
+        self.a.fill(0.0);
+        self.z.fill(0.0);
+        for n in 0..self.n - 1 { self.a[n * self.m + n] = spec::GROUND_CONDUCTANCE; }
+        for &(index, value) in &self.stamps {
+            if index < matrix_len { self.a[index] += value; }
+            else { self.z[index - matrix_len] += value; }
+        }
+        SolveStatus::Solved
+    }
+
+    fn stamp(&mut self, c: &Part, dt: f64, next_t: f64) {
         use Kind::*;
         let (a, b) = (c.nd[0], *c.nd.get(1).unwrap_or(&0));
         let d = *c.nd.get(2).unwrap_or(&0);
         let e = *c.nd.get(3).unwrap_or(&0);
         let v = c.val;
-        let hi = |s: &Self, k: usize| s.v[k] > v / 2.0;
+        let hi = |s: &Self, k: usize| s.trial_v[k] > v / 2.0;
         match c.kind {
             R | Lamp | Bz => self.g(a, b, 1.0 / v),
             Sw | Bt => if c.on != 0 { self.g(a, b, 1e3) },
@@ -116,7 +227,7 @@ impl Island {
             Ldr | Ntc => self.g(a, b, 1.0 / c.rv),
             Jk | Srf | Tf => { let o = if c.kind == Tf { 2 } else { 3 }; let (q, qb) = (c.nd[o], c.nd[o + 1]); self.drive(q, if c.st { v } else { 0.0 }); self.drive(qb, if c.st { 0.0 } else { v }); }
             Dff => { self.drive(d, if c.st { v } else { 0.0 }); self.drive(e, if c.st { 0.0 } else { v }); }
-            Reg => { let vt = 0f64.max(v.min(self.v[a] - self.v[b] - 2.0)); let io = 10.0 * (vt - (self.v[d] - self.v[b])); self.g(d, b, 10.0); self.i(d, b, 10.0 * vt); self.i(a, b, -io); }
+            Reg => { let vt = 0f64.max(v.min(self.trial_v[a] - self.trial_v[b] - 2.0)); let io = 10.0 * (vt - (self.trial_v[d] - self.trial_v[b])); self.g(d, b, 10.0); self.i(d, b, 10.0 * vt); self.i(a, b, -io); }
             Fu => if !c.bl { self.g(a, b, 100.0) },
             Rl => { self.g(a, b, 1.0 / if c.pn > 0.0 { c.pn } else { 100.0 }); if c.on != 0 { self.g(d, e, 1e3); } }
             And | Or | Not | Nand | Nor | Xor => {
@@ -134,7 +245,7 @@ impl Island {
             Tm => {
                 let n = &c.nd; let (vc, gd, ds, ou, rs, ct) = (n[0], n[1], n[4], n[5], n[6], n[7]);
                 self.g(vc, ct, 2e-4); self.g(ct, gd, 1e-4); self.g(vc, rs, 1e-6);
-                let lvl = self.v[gd] + if c.qs { self.v[vc] - self.v[gd] } else { 0.0 };
+                let lvl = self.trial_v[gd] + if c.qs { self.trial_v[vc] - self.trial_v[gd] } else { 0.0 };
                 self.drive(ou, lvl);
                 if !c.qs { self.g(ds, gd, 0.05); }
             }
@@ -145,28 +256,28 @@ impl Island {
                 let is = if c.kind == Led { c.led_is } else if c.kind == Sd { 1e-8 } else { 1e-14 };
                 let vt = 0.02585 * nn;
                 let lo = if c.kind == Zd { -(v - 0.65 + 0.98) } else { -1e3 };
-                let v0 = lo.max((self.v[a] - self.v[b]).min(vt * (100.0 / is).ln()));
+                let v0 = lo.max((self.trial_v[a] - self.trial_v[b]).min(vt * (100.0 / is).ln()));
                 let ef = (v0 / vt).exp(); let mut i0 = is * (ef - 1.0); let mut g = is / vt * ef;
                 if c.kind == Zd { let er = ((-v0 - v + 0.65) / 0.02585).exp(); i0 -= is * (er - 1.0); g += is / 0.02585 * er; }
                 self.g(a, b, g); self.i(a, b, -(i0 - g * v0));
             }
             Op => {
-                let vd = self.v[a] - self.v[b];
+                let vd = self.trial_v[a] - self.trial_v[b];
                 let gain = if c.pn > 0.0 { c.pn } else { 1e4 };
                 let th = (gain * vd / v).clamp(-20.0, 20.0).tanh();
                 let k = gain * (1.0 - th * th); let go = 0.1; let m = self.m;
                 if d != 0 {
                     let r = (d - 1) * m;
-                    self.a[r + d - 1] += go;
-                    if a != 0 { self.a[r + a - 1] -= go * k; }
-                    if b != 0 { self.a[r + b - 1] += go * k; }
-                    self.z[d - 1] += go * (v * th - k * vd);
+                    self.matrix(r + d - 1, go);
+                    if a != 0 { self.matrix(r + a - 1, -go * k); }
+                    if b != 0 { self.matrix(r + b - 1, go * k); }
+                    self.rhs(d - 1, go * (v * th - k * vd));
                 }
             }
             Nm | Pm => {
                 let s = if c.kind == Nm { 1.0 } else { -1.0 };
                 let (gg, dd, ss) = (a, b, d);
-                let vgs = s * (self.v[gg] - self.v[ss]); let vds = s * (self.v[dd] - self.v[ss]); let vo = vgs - v;
+                let vgs = s * (self.trial_v[gg] - self.trial_v[ss]); let vds = s * (self.trial_v[dd] - self.trial_v[ss]); let vo = vgs - v;
                 let be = if c.pn > 0.0 { c.pn } else { 0.01 };
                 let (mut id, mut gm, mut gd) = (0.0, 0.0, 0.0);
                 if vo > 0.0 {
@@ -177,10 +288,10 @@ impl Island {
                 for (r, sg) in [(dd, 1.0), (ss, -1.0)] {
                     if r != 0 {
                         let o = (r - 1) * m;
-                        if gg != 0 { self.a[o + gg - 1] += sg * gm; }
-                        if dd != 0 { self.a[o + dd - 1] += sg * gd; }
-                        if ss != 0 { self.a[o + ss - 1] -= sg * (gm + gd); }
-                        self.z[r - 1] -= sg * q0;
+                        if gg != 0 { self.matrix(o + gg - 1, sg * gm); }
+                        if dd != 0 { self.matrix(o + dd - 1, sg * gd); }
+                        if ss != 0 { self.matrix(o + ss - 1, -sg * (gm + gd)); }
+                        self.rhs(r - 1, -sg * q0);
                     }
                 }
             }
@@ -188,18 +299,18 @@ impl Island {
                 let m = self.m; let r = self.n - 1 + c.row.unwrap();
                 let e_ = match c.kind {
                     Dc => v,
-                    Sg => nz(c.pn) + v * wv(c.wave, (c.fr * self.t) % 1.0, (if c.qn > 0.0 { c.qn } else { 50.0 }) / 100.0),
-                    _ => nz(c.pn) + v * (2.0 * PI * c.fr * self.t + nz(c.qn) * PI / 180.0).sin(),
+                    Sg => c.pn + v * wv(c.wave, (c.fr * next_t) % 1.0, (if c.qn > 0.0 { c.qn } else { 50.0 }) / 100.0),
+                    _ => c.pn + v * (2.0 * PI * c.fr * next_t + c.qn * PI / 180.0).sin(),
                 };
-                if a != 0 { self.a[(a - 1) * m + r] += 1.0; self.a[r * m + a - 1] += 1.0; }
-                if b != 0 { self.a[(b - 1) * m + r] -= 1.0; self.a[r * m + b - 1] -= 1.0; }
-                self.z[r] = e_;
-                self.a[r * m + r] -= nz(if c.kind == Dc { c.pn } else { c.sn });
+                if a != 0 { self.matrix((a - 1) * m + r, 1.0); self.matrix(r * m + a - 1, 1.0); }
+                if b != 0 { self.matrix((b - 1) * m + r, -1.0); self.matrix(r * m + b - 1, -1.0); }
+                self.rhs(r, e_);
+                self.matrix(r * m + r, -series_resistance(c));
             }
             Npn | Pnp => {
                 let s = if c.kind == Npn { 1.0 } else { -1.0 };
                 let (bb, cc, em) = (a, b, d);
-                let be = (s * (self.v[bb] - self.v[em])).min(0.9); let bc = (s * (self.v[bb] - self.v[cc])).min(0.9);
+                let be = (s * (self.trial_v[bb] - self.trial_v[em])).min(0.9); let bc = (s * (self.trial_v[bb] - self.trial_v[cc])).min(0.9);
                 let (is, vt) = (1e-14, 0.02585);
                 let (ef, er) = ((be / vt).exp(), (bc / vt).exp());
                 let (i1, i2, gf, gr) = (is * (ef - 1.0), is * (er - 1.0), is / vt * ef, is / vt * er);
@@ -215,32 +326,49 @@ impl Island {
     }
 
     /// One backward-Euler timestep with Newton iteration, then behavioral/state updates.
-    pub fn step(&mut self) {
-        self.sc += 1;
-        let dt = self.dt; self.t += dt;
+    pub fn step(&mut self) -> SolveStatus {
+        let next_t = self.t + self.dt;
+        if !valid_number(self.dt) || !next_t.is_finite() || next_t <= self.t {
+            self.solve_status = Some(SolveStatus::InvalidParameters);
+            return SolveStatus::InvalidParameters;
+        }
+
         let mut parts = std::mem::take(&mut self.parts);
-        let iters = if self.q { 40 } else { 1 };
-        for it in 0..iters {
-            self.a.fill(0.0); self.z.fill(0.0);
-            let m = self.m;
-            for nn in 1..self.n { self.a[(nn - 1) * m + nn - 1] = 1e-9; }
-            self.xp.copy_from_slice(&self.x);
-            for c in parts.iter() { self.stamp(c, dt); }
-            self.solve();
-            let mut md: f64 = 0.0;
-            for i in 0..m {
-                if self.x[i].is_nan() { self.x.fill(0.0); }
-                md = md.max((self.x[i] - self.xp[i]).abs());
-            }
+        let status = self.solve_step(&parts, next_t);
+        self.solve_status = Some(status);
+        if status == SolveStatus::Solved {
+            self.t = next_t;
+            self.sc += 1;
+            self.x.copy_from_slice(&self.trial_x);
+            self.v.copy_from_slice(&self.trial_v);
             for nn in 1..self.n {
-                self.v[nn] = self.x[nn - 1];
                 if self.v[nn].abs() > self.mv { self.mv = self.v[nn].abs(); self.mn = nn; }
             }
-            if md < 2e-5 { break; }
-            if it == 39 && self.q { self.fail += 1; self.md = md; }
+            for c in &mut parts { self.post(c); }
         }
-        for c in parts.iter_mut() { self.post(c); }
         self.parts = parts;
+        status
+    }
+
+    fn solve_step(&mut self, parts: &[Part], next_t: f64) -> SolveStatus {
+        self.trial_v.copy_from_slice(&self.v);
+        self.xp.copy_from_slice(&self.x);
+        let mut md = 0.0;
+        for _ in 0..if self.q { 40 } else { 1 } {
+            let status = self.assemble(parts, next_t);
+            if status != SolveStatus::Solved { return status; }
+            let status = self.solve();
+            if status != SolveStatus::Solved { return status; }
+
+            md = self.xp.iter().zip(&self.trial_x)
+                .fold(0.0_f64, |delta, (&prev, &next)| delta.max((next - prev).abs()));
+            self.trial_v[1..].copy_from_slice(&self.trial_x[..self.n - 1]);
+            if !self.q || md < spec::CONVERGENCE_TOLERANCE { return SolveStatus::Solved; }
+            self.xp.copy_from_slice(&self.trial_x);
+        }
+        self.fail += 1;
+        self.md = md;
+        SolveStatus::NotConverged
     }
 
     fn post(&mut self, c: &mut Part) {
@@ -371,15 +499,19 @@ impl Island {
     /// Source current for a voltage-source part (positive out of the + terminal... as solved).
     pub fn source_current(&self, c: &Part) -> f64 { c.row.map(|r| self.x[self.n - 1 + r]).unwrap_or(0.0) }
 
+    fn rejected(&self) -> bool { self.solve_status.is_some_and(|s| s != SolveStatus::Solved) }
+
     /// Advance to simulation time `tg`, optionally stopping at a wall-clock deadline.
     pub fn advance(&mut self, tg: f64, deadline: Option<Instant>) {
+        let start = self.t;
         let mut i = 0u32;
         while self.t < tg {
-            self.step();
+            if self.step() != SolveStatus::Solved { break; }
             i += 1;
             if i & 7 == 0 { if let Some(d) = deadline { if Instant::now() > d { break; } } }
         }
-        self.lag = self.t < tg - self.dt;
+        self.lag = !self.rejected() && self.t < tg - self.dt;
+        if self.t == start { return; }
         for c in self.parts.iter_mut().filter(|c| c.kind == Kind::Os) {
             let (mn, mx) = c.ta.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
             c.tl = if (mx - mn) as f64 > 1e-3 { (mx + mn) as f64 / 2.0 } else { 0.0 };
@@ -405,7 +537,7 @@ pub struct Sim {
     pub wire_nodes: Vec<Option<usize>>,
     comp_map: Vec<Option<(usize, usize)>>,
     node_map: Vec<Option<(usize, usize)>>,
-    t_idle: f64,
+    clock: f64,
 }
 
 impl Sim {
@@ -426,12 +558,27 @@ impl Sim {
                 if let Some(pv) = prev.and_then(|o| o.part(c.src)) { c.copy_dyn(pv); }
             }
             for (l, &g) in s.gn.iter().enumerate() { if g != 0 { node_map[g] = Some((gi, l)); } }
-            islands.push(Island::new(gi, s, t0));
+            let mut island = Island::new(gi, s, t0);
+            // A rejected or catching-up island resumes from its last accepted step.
+            if let Some(old) = prev.and_then(|p| {
+                let (g, _) = p.comp_map.get(island.parts.first()?.src)?.as_ref()?;
+                p.islands.get(*g)
+            }).filter(|old| (old.rejected() || old.t < t0) && old.gn == island.gn && old.parts.len() == island.parts.len()
+                && old.parts.iter().zip(&island.parts).all(|(a, b)| a.src == b.src && a.kind == b.kind && a.nd == b.nd))
+            {
+                island.t = old.t;
+                island.solve_status = old.solve_status;
+                island.x.copy_from_slice(&old.x);
+                island.v.copy_from_slice(&old.v);
+                island.sc = old.sc;
+                island.md = old.md;
+            }
+            islands.push(island);
         }
-        Sim { islands, n_nodes: nl.n_nodes, has_ground: nl.has_ground, qs, lag_count: 0, wire_nodes: nl.wire_nodes, comp_map, node_map, t_idle: t0 }
+        Sim { islands, n_nodes: nl.n_nodes, has_ground: nl.has_ground, qs, lag_count: 0, wire_nodes: nl.wire_nodes, comp_map, node_map, clock: t0 }
     }
 
-    pub fn time(&self) -> f64 { self.islands.iter().map(|i| i.t).fold(None, |a: Option<f64>, t| Some(a.map_or(t, |x| x.min(t)))).unwrap_or(self.t_idle) }
+    pub fn time(&self) -> f64 { self.clock }
     pub fn part(&self, comp: usize) -> Option<&Part> { self.comp_map.get(comp).copied().flatten().map(|(g, l)| &self.islands[g].parts[l]) }
     pub fn part_mut(&mut self, comp: usize) -> Option<&mut Part> { self.comp_map.get(comp).copied().flatten().map(move |(g, l)| &mut self.islands[g].parts[l]) }
     /// Voltage at a global node id (0 = ground).
@@ -447,7 +594,10 @@ impl Sim {
     pub fn poke(&mut self, comp: usize, on: Option<u8>, pp: Option<f64>, f: Option<&str>) {
         if let Some(c) = self.part_mut(comp) {
             if let Some(o) = on { c.on = o; }
-            if let Some(w) = pp { c.pp = w.clamp(0.0, 1.0); }
+            if let Some(w) = pp {
+                c.invalid_live = !valid_number(w);
+                c.pp = w.clamp(0.0, 1.0);
+            }
             if let Some(s) = f { if matches!(c.kind, Kind::Ldr | Kind::Ntc | Kind::Sol) { c.rlive(s); } }
         }
     }
@@ -455,7 +605,18 @@ impl Sim {
     /// Advance every island (in parallel) to time `tg`.
     pub fn advance_to(&mut self, tg: f64, budget_ms: Option<f64>) -> FrameStats {
         let dl = budget_ms.map(|b| Instant::now() + std::time::Duration::from_secs_f64(b / 1000.0));
-        self.islands.par_iter_mut().for_each(|i| i.advance(tg, dl));
+        let clock = self.clock;
+        // Decide who sets this batch's clock before any rejected island can recover.
+        // An island behind the clock rejoins after it catches up by the start of a batch.
+        let synchronized = self.islands.par_iter_mut().filter_map(|i| {
+            let on_clock = !i.rejected() && i.t >= clock;
+            i.advance(tg, dl);
+            (on_clock && !i.rejected()).then_some(i.t)
+        }).reduce_with(f64::min);
+        self.clock = synchronized
+            .or_else(|| self.islands.iter().map(|i| i.t).reduce(f64::max))
+            .unwrap_or(clock)
+            .max(clock);
         let mut s = FrameStats::default();
         for i in self.islands.iter_mut() {
             s.lag |= i.lag;

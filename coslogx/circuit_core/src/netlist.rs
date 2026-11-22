@@ -1,6 +1,7 @@
 //! Netlist compiler: union-find node coalescing + island partitioning.
 use crate::kind::Kind;
 use crate::project::{Component, Project};
+use crate::spec;
 use crate::units::pv;
 use std::collections::HashMap;
 
@@ -18,6 +19,8 @@ pub struct Part {
     pub gnd: Vec<usize>,       // global node ids (kept for lookups/diagnostics)
     pub name: Option<String>,
     pub val: f64, pub fr: f64, pub pn: f64, pub qn: f64, pub sn: f64,
+    invalid_params: bool,
+    pub(crate) invalid_live: bool,
     pub led_is: f64, pub wave: Wave,
     pub row: Option<usize>,    // voltage-source row (island-local)
     pub g: [f64; 3],           // transformer inverse-inductance matrix
@@ -41,17 +44,28 @@ impl Part {
         self.pi = o.pi; self.pv = o.pv; self.ia = o.ia; self.pw = o.pw;
         if !o.ta.is_empty() { self.ta = o.ta.clone(); self.tb = o.tb.clone(); self.ti = o.ti; self.wt = o.wt; self.py = o.py; self.tl = o.tl; self.nt = o.nt; }
     }
+    pub(crate) fn valid_parameters(&self) -> bool {
+        !self.invalid_params && !self.invalid_live
+            && [self.val, self.fr, self.pn, self.qn, self.sn, self.rv, self.pp].into_iter().all(valid_number)
+            && (!matches!(self.kind, Kind::R | Kind::L | Kind::C) || self.val > 0.0)
+    }
+
     /// LDR / NTC resistance from the light / temperature setting; solar light fraction.
     pub fn rlive(&mut self, f: &str) {
-        let nz = |x: f64, d: f64| if x.is_nan() || x == 0.0 { d } else { x };
+        if !matches!(self.kind, Kind::Sol | Kind::Ldr | Kind::Ntc) { return; }
+        let value = pv(f);
+        self.invalid_live = !valid_number(value);
+        let nz = |d: f64| if value.is_nan() || value == 0.0 { d } else { value };
         match self.kind {
-            Kind::Sol => self.pp = (nz(pv(f), 0.0) / 100.0).clamp(0.0, 1.0),
-            Kind::Ldr => { let l = (nz(pv(f), 0.0) / 100.0).clamp(0.0, 1.0); self.rv = (200.0 + (self.val - 200.0) * (1.0 - l) * (1.0 - l)).max(1.0); }
-            Kind::Ntc => { let t = nz(pv(f), 25.0) + 273.15; self.rv = (self.val * (3950.0 * (1.0 / t - 1.0 / 298.15)).exp()).max(1.0); }
+            Kind::Sol => self.pp = (nz(0.0) / 100.0).clamp(0.0, 1.0),
+            Kind::Ldr => { let l = (nz(0.0) / 100.0).clamp(0.0, 1.0); self.rv = (200.0 + (self.val - 200.0) * (1.0 - l) * (1.0 - l)).max(1.0); }
+            Kind::Ntc => { let t = nz(25.0) + 273.15; self.rv = (self.val * (3950.0 * (1.0 / t - 1.0 / 298.15)).exp()).max(1.0); }
             _ => {}
         }
     }
 }
+
+pub(crate) fn valid_number(x: f64) -> bool { x.abs() < spec::MAX_RATIO }
 
 fn nzf(x: f64) -> f64 { if x.is_nan() { 0.0 } else { x } }
 
@@ -71,27 +85,38 @@ pub fn rnd(seed: u64, i: usize) -> f64 {
 pub fn make_part(c: &Component, src: usize, nd: Vec<usize>, seed: u64) -> Part {
     let t = c.t;
     let s = |o: &Option<String>| pv(o.as_deref().unwrap_or("undefined"));
+    let invalid_params = spec::part(t.code()).unwrap().params.iter().any(|p| {
+        // Live inputs are checked separately. Scope volts/div is a display setting.
+        let separate = p.key == "f" && matches!(t, Kind::Pot | Kind::Ldr | Kind::Ntc | Kind::Sol | Kind::Os);
+        p.options.is_empty() && !separate && c.get(p.key).is_some_and(|v| !valid_number(pv(v)))
+    });
     let mut val = s(&c.v);
     if !(val > 0.0) && t != Kind::Dc { val = if t == Kind::Tr { 1.0 } else { 1e-3 }; }
     let mut fr = s(&c.f);
     if !(fr > 0.0) { fr = 50.0; }
-    let (pn, qn, sn) = (s(&c.p), s(&c.q), s(&c.s));
+    let (pn, qn, sn) = (nzf(s(&c.p)), nzf(s(&c.q)), nzf(s(&c.s)));
     if matches!(t, Kind::R | Kind::L | Kind::C) && pn > 0.0 { val *= 1.0 + pn / 100.0 * rnd(seed, c.si.unwrap_or(src)); }
     let wave = match c.k.as_deref() { Some("square") => Wave::Square, Some("triangle") => Wave::Triangle, Some("sawtooth") => Wave::Sawtooth, _ => Wave::Sine };
     let os = t == Kind::Os;
     let mut p = Part {
         kind: t, src, gnd: nd.clone(), nd, name: c.n.clone(), val, fr, pn, qn, sn,
-        led_is: led_is(c.p.as_deref().unwrap_or("red")), wave, row: None, g: [0.0; 3], iv: 0.0, nt: 0.0,
+        invalid_params, invalid_live: false, led_is: led_is(c.p.as_deref().unwrap_or("red")), wave, row: None, g: [0.0; 3], iv: 0.0, nt: 0.0,
         on: c.on, pp: 0.0, rv: 0.0, vp: 0.0, ip: 0.0, is: 0.0, av: 0.0, sq: 0.0, gl: 0.0,
         cnt: 0, pc: false, st: false, qs: false, bv: 0.0, ht: 0.0, bl: false, w: 0.0, ang: 0.0, cur: 0.0,
         pi: 0.0, pv: 0.0, ia: 0.0, pw: 0.0,
         ta: if os { vec![0.0; NS] } else { vec![] }, tb: if os { vec![0.0; NS] } else { vec![] },
         ti: NS, wt: 0, py: 0.0, tl: 0.0,
     };
-    if t == Kind::C { p.vp = nzf(qn); }
-    if t == Kind::L { p.ip = nzf(qn); }
-    if t == Kind::Pot { p.pp = (nzf(s(&c.f)) / 100.0).clamp(0.0, 1.0); }
-    if matches!(t, Kind::Ldr | Kind::Ntc | Kind::Sol) { p.rlive(c.f.as_deref().unwrap_or("undefined")); }
+    if t == Kind::C && valid_number(qn) { p.vp = qn; }
+    if t == Kind::L && valid_number(qn) { p.ip = qn; }
+    if t == Kind::Pot {
+        p.invalid_live = c.f.is_some() && !valid_number(s(&c.f));
+        p.pp = (nzf(s(&c.f)) / 100.0).clamp(0.0, 1.0);
+    }
+    if matches!(t, Kind::Ldr | Kind::Ntc | Kind::Sol) {
+        p.rlive(c.f.as_deref().unwrap_or("undefined"));
+        p.invalid_live &= c.f.is_some();
+    }
     p
 }
 
@@ -102,7 +127,7 @@ pub struct Netlist {
     pub has_ground: bool,
 }
 
-fn find(uf: &mut Vec<usize>, mut a: usize) -> usize {
+pub(crate) fn find(uf: &mut [usize], mut a: usize) -> usize {
     while uf[a] != a { uf[a] = uf[uf[a]]; a = uf[a]; }
     a
 }
@@ -166,6 +191,9 @@ pub fn groupize(nl: &Netlist, qs: f64) -> Vec<IslandSpec> {
             let r = find(&mut uf, k);
             let gi = *gm.entry(r).or_insert_with(|| { groups.push(vec![]); groups.len() - 1 });
             groups[gi].push(i);
+        } else if matches!(c.kind, Kind::Dc | Kind::Ac | Kind::Sg) || !c.valid_parameters() {
+            // Keep ground-tied sources available for equation checks and short-path diagnostics.
+            groups.push(vec![i]);
         }
     }
     groups.into_iter().map(|ids| {

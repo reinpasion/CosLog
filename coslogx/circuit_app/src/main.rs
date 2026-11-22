@@ -345,6 +345,8 @@ impl App {
                         self.audio.set(sim.buzzer_tone());
                         self.acc = DynAcc::default();
                         if coarsen { *sim = sim.rebuild(&self.ed.proj, self.qs); }
+                    } else {
+                        diag::sync_unsolvable(sim, &mut self.dd);
                     }
                 }
             }

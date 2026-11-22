@@ -52,6 +52,14 @@
   "defaultSeed": 24301,
   "defaultSeedHex": "0x5EED"
  },
+ "solver": {
+  "maxRatio": 1e300,
+  "groundConductance": 1e-9,
+  "convergenceTolerance": 2e-5,
+  "residualTolerance": 1e-12,
+  "unsolvableMessage": "Circuit section has a singular matrix. Check for ideal voltage sources connected in parallel, in a loop, or across a short.",
+  "invalidParametersMessage": "Circuit section has a non-finite parameter or an out-of-range value, tolerance, or matrix coefficient."
+ },
  "diagnostics": {
   "sourceShortCurrentA": 15,
   "sourceRunawayCurrentA": 20,

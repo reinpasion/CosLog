@@ -42,8 +42,17 @@ function pv(s){const m=/^\s*([-+]?[\d.]+(?:e[-+]?\d+)?)\s*(meg|[a-zµ])?/i.exec(
 function fm(x,u){const a=Math.abs(x);if(a<1e-12)return'0 '+u;for(const[k,p]of[[1e9,'G'],[1e6,'M'],[1e3,'k'],[1,''],[1e-3,'m'],[1e-6,'µ'],[1e-9,'n']])if(a>=k*.9995)return+(x/k).toPrecision(3)+' '+p+u;return'0 '+u}
 const onSeg=(p,w)=>(w.x1==w.x2&&p[0]==w.x1&&p[1]>=Math.min(w.y1,w.y2)&&p[1]<=Math.max(w.y1,w.y2))||(w.y1==w.y2&&p[1]==w.y1&&p[0]>=Math.min(w.x1,w.x2)&&p[0]<=Math.max(w.x1,w.x2));
 /* ---------- netlist + solver ---------- */
-let N,m;
-let SEED=24301;
+let N;
+let SEED=SPEC.T;
+function rejected(status){return status!=null&&status!==SIMK.status.solved}
+function validNumber(value){return Math.abs(value)<SIMK.solver.maxRatio}
+function validParameters(c){
+ return !c.invalidParams&&!c.invalidLive
+  &&[c.val,c.fr,c.pn,c.qn,c.sn,c.rv??0,c.pp??0].every(validNumber)
+  &&(!['r','l','c'].includes(c.t)||c.val>0)
+}
+const hasLiveValue=c=>['pot','ldr','ntc','sol'].includes(c.t);
+const validLiveValue=c=>c.f==null||validNumber(pv(c.f));
 const M64=(1n<<64n)-1n;
 function rnd64(seed,i){let z=(BigInt(seed)+BigInt(i+1)*0x9E3779B97F4A7C15n)&M64;z=((z^(z>>30n))*0xBF58476D1CE4E5B9n)&M64;z=((z^(z>>27n))*0x94D049BB133111EBn)&M64;z^=z>>31n;return Number(z>>11n)/2**52-1}
 function build(){const uf=[],pm={},pts=[];
@@ -52,31 +61,142 @@ function build(){const uf=[],pm={},pts=[];
  comps.forEach(c=>c.id=pins(c).map(p=>id(p[0],p[1])));wires.forEach(w=>{w.a=id(w.x1,w.y1);w.b=id(w.x2,w.y2)});
  const g=uf.length;uf.push(g);comps.forEach(c=>{if(c.t=='gnd')u(c.id[0],g)});
  wires.forEach(w=>{u(w.a,w.b);pts.forEach((p,i)=>{if(onSeg(p,w))u(i,w.a)})});
- const idx={};idx[f(g)]=0;N=1;let nv=0,fmx=0,q=0;
+ const idx={};idx[f(g)]=0;N=1;let nv=0,q=0;
  comps.forEach((c,ci)=>{c.nd=c.id.map(i=>{const r=f(i);if(idx[r]===undefined)idx[r]=N++;return idx[r]});
-  c.na=c.nd[0];c.nb=c.nd[1];c.nc=c.nd[2];c.ne=c.nd[3];c.val=pv(c.v);if(!(c.val>0)&&c.t!='dc')c.val=c.t=='tr'?1:1e-3;c.fr=pv(c.f);if(!(c.fr>0))c.fr=50;c.pn=pv(c.p);c.qn=pv(c.q);c.sn=pv(c.s);c.rnd=rnd64(SEED,c.si!==undefined?c.si:ci);if('rcl'.includes(c.t)&&c.pn>0)c.val*=1+c.pn/100*c.rnd;if(c.t=='ldr'||c.t=='ntc'||c.t=='sol')rlive(c);if(!c.init){c.init=1;if(c.t=='c')c.vp=c.qn||0;if(c.t=='l')c.ip=c.qn||0}
-  c.row=(c.t=='dc'||c.t=='ac'||c.t=='sg')?nv++:-1;if(c.t=='ac'||c.t=='sg')fmx=Math.max(fmx,c.fr);if(NL.includes(c.t))q=1;if(c.t=='pot')c.pp=Math.min(1,Math.max(0,(pv(c.f)||0)/100));if(c.t=='os'&&!c.ta){c.ta=new Float32Array(NS);c.tb=new Float32Array(NS);c.ti=NS;c.wt=0;c.py=0;c.tl=0}});
- wires.forEach(w=>{const r=idx[f(w.a)];w.nd=r===undefined?-1:r});m=N-1+nv;const gs=groupize(),dt=gs.length?Math.min(...gs.map(g=>g.dt)):1e-4*qs;
- net={fail:0,lag:0,mv:0,md:0,bn:0,dt,q,t:net?net.t:0};farm.gs=gs;farmInv();hasG=comps.some(c=>c.t=='gnd');ds=statics();dd=[];render();jn=junc()}
+  c.na=c.nd[0];c.nb=c.nd[1];c.nc=c.nd[2];c.ne=c.nd[3];
+  // Live inputs are checked separately. Scope volts/div is a display setting.
+  c.invalidParams=(SX[c.t]||[]).some(([key,,,,options])=>{
+   const separate=key=='f'&&(hasLiveValue(c)||c.t=='os');
+   return !options&&!separate&&c[key]!=null&&!validNumber(pv(c[key]));
+  });
+  c.invalidLive=hasLiveValue(c)&&!validLiveValue(c);
+  c.val=pv(c.v);if(!(c.val>0)&&c.t!='dc')c.val=c.t=='tr'?1:1e-3;c.fr=pv(c.f);if(!(c.fr>0))c.fr=50;c.pn=pv(c.p)||0;c.qn=pv(c.q)||0;c.sn=pv(c.s)||0;c.rnd=rnd64(SEED,c.si!==undefined?c.si:ci);if('rcl'.includes(c.t)&&c.pn>0)c.val*=1+c.pn/100*c.rnd;if(c.t=='ldr'||c.t=='ntc'||c.t=='sol')rlive(c);if(!c.init){c.init=1;if(c.t=='c')c.vp=validNumber(c.qn)?c.qn:0;if(c.t=='l')c.ip=validNumber(c.qn)?c.qn:0}
+  c.row=(c.t=='dc'||c.t=='ac'||c.t=='sg')?nv++:-1;if(NL.includes(c.t))q=1;if(c.t=='pot')c.pp=Math.min(1,Math.max(0,(pv(c.f)||0)/100));if(c.t=='os'&&!c.ta){c.ta=new Float32Array(NS);c.tb=new Float32Array(NS);c.ti=NS;c.wt=0;c.py=0;c.tl=0}});
+ wires.forEach(w=>{const r=idx[f(w.a)];w.nd=r===undefined?-1:r});const gs=groupize(),dt=gs.length?Math.min(...gs.map(g=>g.dt)):1e-4*qs;
+ // Rejected and catching-up islands resume from their last accepted step.
+ if(run&&net)for(const g of gs){
+  const old=farm.gs[g.id];
+  if(old&&(rejected(old.status)||old.t<net.t)&&old.comps.length===g.comps.length&&old.comps.every((c,i)=>c===g.comps[i])
+      &&old.gn.length===g.gn.length&&old.gn.every((n,i)=>n===g.gn[i])){
+   g.status=old.status;g.t=old.t;g.x=old.x;g.md=old.md;
+  }
+ }
+ net={fail:0,lag:0,mv:0,md:0,bn:0,dt,q,t:net?net.t:0};farm.gs=gs;farmInv();hasG=comps.some(c=>c.t=='gnd');ds=statics();if(!run)dd=[];render();jn=junc()}
 /* ---------- multi-core simulation engine ----------
    The circuit is cut into independent sections (parts that only touch each other
    through Ground).  Every section is its own small matrix problem, so the sections
    can be solved on different CPU cores.  Engine() is the code that runs inside each
    Web Worker (it is also used directly on the page as a single-thread fallback). */
 function Engine(post){
-const{NS,LC,SF}=SIMK,PI=Math.PI;
-let N,m,A,z,x,xp,V,comps,net,sc=0,groups=[],gmap={};
-const S=(p,q,r,s,g)=>{if(p){if(r)A[(p-1)*m+r-1]+=g;if(s)A[(p-1)*m+s-1]-=g}if(q){if(r)A[(q-1)*m+r-1]-=g;if(s)A[(q-1)*m+s-1]+=g}};
-function dst(an,ca,Is,Vt){const v0=Math.min(V[an]-V[ca],Vt*Math.log(100/Is)),ef=Math.exp(v0/Vt),i0=Is*(ef-1),g=Is/Vt*ef;S(an,ca,an,ca,g);I(an,ca,-(i0-g*v0))}
-function tS(r,B,C,E,s,q0,qx,qy){if(r){const o=(r-1)*m;if(B)A[o+B-1]+=qx+qy;if(E)A[o+E-1]-=qx;if(C)A[o+C-1]-=qy;z[r-1]-=s*q0}}
-const I=(a,b,i)=>{if(a)z[a-1]+=i;if(b)z[b-1]-=i};
-function solve(){for(let i=0;i<m;i++){let p=i,mx=Math.abs(A[i*m+i]);for(let r=i+1;r<m;r++){const a=Math.abs(A[r*m+i]);if(a>mx){mx=a;p=r}}
- if(mx<1e-30)continue;if(p!=i){for(let k=i;k<m;k++){const t=A[i*m+k];A[i*m+k]=A[p*m+k];A[p*m+k]=t}const t=z[i];z[i]=z[p];z[p]=t}
- const d=A[i*m+i];for(let r=i+1;r<m;r++){const f=A[r*m+i]/d;if(f){for(let k=i;k<m;k++)A[r*m+k]-=f*A[i*m+k];z[r]-=f*z[i]}}}
- for(let i=m-1;i>=0;i--){let s=z[i];for(let k=i+1;k<m;k++)s-=A[i*m+k]*x[k];x[i]=A[i*m+i]?s/A[i*m+i]:0}}
-function step(){sc++;const dt=net.dt;net.t+=dt;
- for(let it=0;it<(net.q?40:1);it++){A.fill(0);z.fill(0);for(let n=1;n<N;n++)A[(n-1)*m+n-1]=1e-9;xp.set(x);
-  for(const c of comps){const a=c.na,b=c.nb,d=c.nc,e=c.ne,v=c.val;switch(c.t){
+const{NS,LC,SF,NL,solver,status}=SIMK,PI=Math.PI;
+const {solved,unsolvable,invalidParameters,notConverged}=status;
+const {groundConductance,convergenceTolerance,residualTolerance}=solver;
+let N,m,A,z,x,xp,V,trialX,trialV,workA,workZ,comps,net,roots,sc=0,groups=[],gmap={};
+const active=[],pivots=[];
+// Matrix entries use flat indices, followed by RHS entries.
+const stamps=[],currents=[];
+const matrix=(index,value)=>{stamps.push(index,value)};
+const rhs=(row,value)=>{stamps.push(A.length+row,value)};
+const seriesResistance=c=>c.t=='dc'?c.pn:c.sn;
+const S=(p,q,r,s,g)=>{if(p){if(r)matrix((p-1)*m+r-1,g);if(s)matrix((p-1)*m+s-1,-g)}if(q){if(r)matrix((q-1)*m+r-1,-g);if(s)matrix((q-1)*m+s-1,g)}};
+function dst(an,ca,Is,Vt){const v0=Math.min(trialV[an]-trialV[ca],Vt*Math.log(100/Is)),ef=Math.exp(v0/Vt),i0=Is*(ef-1),g=Is/Vt*ef;S(an,ca,an,ca,g);I(an,ca,-(i0-g*v0))}
+function tS(r,B,C,E,s,q0,qx,qy){if(r){const o=(r-1)*m;if(B)matrix(o+B-1,qx+qy);if(E)matrix(o+E-1,-qx);if(C)matrix(o+C-1,-qy);rhs(r-1,-s*q0)}}
+const I=(a,b,i)=>{if(a)rhs(a-1,i);if(b)rhs(b-1,-i)};
+function solve(){
+ const n=active.length;
+ if(n===m){workA.set(A);workZ.set(z)}
+ else for(let r=0;r<n;r++){
+  for(let c=0;c<n;c++)workA[r*n+c]=A[active[r]*m+active[c]];
+  workZ[r]=z[active[r]];
+ }
+ pivots.length=0;
+ for(let c=0;c<n;c++){
+  const r=pivots.length;
+  let p=r,mx=0;
+  for(let i=r;i<n;i++){
+   const magnitude=Math.abs(workA[i*n+c]);
+   if(!Number.isFinite(magnitude))return invalidParameters;
+   if(magnitude>mx){mx=magnitude;p=i}
+  }
+  if(mx===0)continue;
+  if(p!==r){
+   for(let k=c;k<n;k++){const t=workA[r*n+k];workA[r*n+k]=workA[p*n+k];workA[p*n+k]=t}
+   const t=workZ[r];workZ[r]=workZ[p];workZ[p]=t;
+  }
+  const d=workA[r*n+c];
+  for(let i=r+1;i<n;i++){
+   const f=workA[i*n+c]/d;
+   if(f!==0){for(let k=c+1;k<n;k++)workA[i*n+k]-=f*workA[r*n+k];workZ[i]-=f*workZ[r]}
+  }
+  pivots.push(c);
+ }
+
+ // Keep free variables at zero, including the currents of omitted source branches.
+ trialX.fill(0);
+ for(let r=pivots.length-1;r>=0;r--){
+  const c=pivots[r];
+  let value=workZ[r];
+  for(let k=c+1;k<n;k++)value-=workA[r*n+k]*trialX[active[k]];
+  trialX[active[c]]=value/workA[r*n+c];
+  if(!Number.isFinite(trialX[active[c]]))return invalidParameters;
+ }
+
+ // Check every original equation with a bound scaled by its RHS and term magnitudes.
+ for(let r=0;r<m;r++){
+  let residual=-z[r],bound=residualTolerance*Math.abs(z[r]);
+  for(let c=0;c<m;c++){
+   const term=A[r*m+c]*trialX[c];
+   residual+=term;bound+=residualTolerance*Math.abs(term);
+  }
+  if(!Number.isFinite(residual)||!Number.isFinite(bound))return invalidParameters;
+  if(Math.abs(residual)>bound)return unsolvable;
+ }
+ return solved;
+}
+function assemble(dt,nextT){
+ stamps.length=0;currents.length=0;
+ let smallest=groundConductance,largest=groundConductance;
+ for(const c of comps){
+  if(!validParameters(c))return invalidParameters;
+  const start=stamps.length;
+  stamp(c,dt,nextT);
+  const linear=!NL.includes(c.t);
+  for(let i=start;i<stamps.length;i+=2){
+   const magnitude=Math.abs(stamps[i+1]);
+   if(!validNumber(magnitude))return invalidParameters;
+   if(stamps[i]<A.length&&magnitude!==0){
+    largest=Math.max(largest,magnitude);
+    // A reverse-biased junction can have a near-zero Newton slope.
+    if(linear)smallest=Math.min(smallest,magnitude);
+   }
+  }
+ }
+ if(!validNumber(largest/smallest))return invalidParameters;
+
+ // Keep the first independent source branches in part order and check all original rows.
+ active.length=m;
+ for(let i=0;i<m;i++)active[i]=i;
+ for(let i=0;i<N;i++)roots[i]=i;
+ const root=node=>{while(roots[node]!==node)node=roots[node]=roots[roots[node]];return node};
+ for(const c of comps){
+  if(c.row<0||seriesResistance(c)!==0)continue;
+  const a=root(c.na),b=root(c.nb);
+  if(a===b)active[N-1+c.row]=-1;
+  else roots[a]=b;
+ }
+ let count=0;
+ for(let i=0;i<m;i++)if(active[i]>=0)active[count++]=i;
+ active.length=count;
+ A.fill(0);z.fill(0);
+ for(let i=0;i<N-1;i++)A[i*m+i]=groundConductance;
+ for(let i=0;i<stamps.length;i+=2){
+  const index=stamps[i],value=stamps[i+1];
+  if(index<A.length)A[index]+=value;
+  else z[index-A.length]+=value;
+ }
+ return solved;
+}
+function stamp(c,dt,nextT){const a=c.na,b=c.nb,d=c.nc,e=c.ne,v=c.val;switch(c.t){
    case'r':case'lamp':case'bz':S(a,b,a,b,1/v);break;case'sw':case'bt':if(c.on)S(a,b,a,b,1e3);break;
    case'mo':{const g=1/(c.pn>0?c.pn:2),E=v/300*c.w;S(a,b,a,b,g);I(a,b,g*E);break}
    case'sp':{const o=c.on?d:b;S(a,o,a,o,1e3);break}
@@ -87,28 +207,54 @@ function step(){sc++;const dt=net.dt;net.t+=dt;
    case'nb':if(!c.on)S(a,b,a,b,1e3);break;
    case'jk':case'srf':case'tf':{const o=c.t=='tf'?2:3,q=c.nd[o],qb=c.nd[o+1];S(q,0,q,0,.02);I(q,0,.02*(c.st?v:0));S(qb,0,qb,0,.02);I(qb,0,.02*(c.st?0:v));break}
    case'dff':{S(d,0,d,0,.02);I(d,0,.02*(c.st?v:0));S(e,0,e,0,.02);I(e,0,.02*(c.st?0:v));break}
-   case'reg':{const vt=Math.max(0,Math.min(v,V[a]-V[b]-2)),io=10*(vt-(V[d]-V[b]));S(d,b,d,b,10);I(d,b,10*vt);I(a,b,-io);break}
+   case'reg':{const vt=Math.max(0,Math.min(v,trialV[a]-trialV[b]-2)),io=10*(vt-(trialV[d]-trialV[b]));S(d,b,d,b,10);I(d,b,10*vt);I(a,b,-io);break}
    case'fu':if(!c.bl)S(a,b,a,b,100);break;
    case'rl':S(a,b,a,b,1/(c.pn>0?c.pn:100));if(c.on)S(d,e,d,e,1e3);break;
-   case'and':case'or':case'not':case'nand':case'nor':case'xor':{const hi=V[a]>v/2,hb=V[b]>v/2,o=c.t=='not'?!hi:c.t=='and'?hi&&hb:c.t=='or'?hi||hb:c.t=='nand'?!(hi&&hb):c.t=='nor'?!(hi||hb):hi!=hb,ot=c.t=='not'?b:d;S(ot,0,ot,0,.02);I(ot,0,.02*(o?v:0));break}case'am':S(a,b,a,b,1e3);break;case'vm':S(a,b,a,b,1e-7);break;
+   case'and':case'or':case'not':case'nand':case'nor':case'xor':{const hi=trialV[a]>v/2,hb=trialV[b]>v/2,o=c.t=='not'?!hi:c.t=='and'?hi&&hb:c.t=='or'?hi||hb:c.t=='nand'?!(hi&&hb):c.t=='nor'?!(hi||hb):hi!=hb,ot=c.t=='not'?b:d;S(ot,0,ot,0,.02);I(ot,0,.02*(o?v:0));break}case'am':S(a,b,a,b,1e3);break;case'vm':S(a,b,a,b,1e-7);break;
    case'om':I(a,b,1e-3);break;case'c':S(a,b,a,b,v/dt);I(a,b,v/dt*c.vp);break;case'l':S(a,b,a,b,dt/v);I(a,b,-c.ip);break;
    case'tr':S(a,b,a,b,c.g[0]);S(d,e,d,e,c.g[2]);S(a,b,d,e,c.g[1]);S(d,e,a,b,c.g[1]);I(a,b,-c.ip);I(d,e,-c.is);break;
-   case'tm':{const n=c.nd,vc=n[0],gd=n[1],ds=n[4],ou=n[5],rs=n[6],ct=n[7];S(vc,ct,vc,ct,2e-4);S(ct,gd,ct,gd,1e-4);S(vc,rs,vc,rs,1e-6);S(ou,0,ou,0,.02);I(ou,0,.02*(V[gd]+(c.qs?V[vc]-V[gd]:0)));if(!c.qs)S(ds,gd,ds,gd,.05);break}
+   case'tm':{const n=c.nd,vc=n[0],gd=n[1],ds=n[4],ou=n[5],rs=n[6],ct=n[7];S(vc,ct,vc,ct,2e-4);S(ct,gd,ct,gd,1e-4);S(vc,rs,vc,rs,1e-6);S(ou,0,ou,0,.02);I(ou,0,.02*(trialV[gd]+(c.qs?trialV[vc]-trialV[gd]:0)));if(!c.qs)S(ds,gd,ds,gd,.05);break}
    case'cs':I(a,b,v);break;
    case'pot':S(a,d,a,d,1/(v*c.pp+1e-3));S(d,b,d,b,1/(v*(1-c.pp)+1e-3));break;
-   case'd':case'sd':case'led':case'zd':{const nn=c.t=='led'?2:1,Is=c.t=='led'?(LC[c.p]||LC.red)[0]:c.t=='sd'?1e-8:1e-14,Vt=.02585*nn,lo=c.t=='zd'?-(v-.65+.98):-1e3;let v0=Math.max(lo,Math.min(V[a]-V[b],Vt*Math.log(100/Is))),ef=Math.exp(v0/Vt),i0=Is*(ef-1),g=Is/Vt*ef;
-    if(c.t=='zd'){const er=Math.exp((-v0-v+.65)/.02585);i0-=Is*(er-1);g+=Is/.02585*er}S(a,b,a,b,g);I(a,b,-(i0-g*v0));c.cur=i0+g*(V[a]-V[b]-v0);break}
-   case'op':{const vd=V[a]-V[b],G=c.pn>0?c.pn:1e4,th=Math.tanh(Math.max(-20,Math.min(20,G*vd/v))),k=G*(1-th*th),Go=.1;if(d){const r=(d-1)*m;A[r+d-1]+=Go;if(a)A[r+a-1]-=Go*k;if(b)A[r+b-1]+=Go*k;z[d-1]+=Go*(v*th-k*vd)}break}
-   case'nm':case'pm':{const s=c.t=='nm'?1:-1,gg=a,dd=b,ss=d,vgs=s*(V[gg]-V[ss]),vds=s*(V[dd]-V[ss]),vo=vgs-v,be=c.pn>0?c.pn:.01;let id=0,gm=0,gd=0;
+   case'd':case'sd':case'led':case'zd':{const nn=c.t=='led'?2:1,Is=c.t=='led'?(LC[c.p]||LC.red)[0]:c.t=='sd'?1e-8:1e-14,Vt=.02585*nn,lo=c.t=='zd'?-(v-.65+.98):-1e3;let v0=Math.max(lo,Math.min(trialV[a]-trialV[b],Vt*Math.log(100/Is))),ef=Math.exp(v0/Vt),i0=Is*(ef-1),g=Is/Vt*ef;
+    if(c.t=='zd'){const er=Math.exp((-v0-v+.65)/.02585);i0-=Is*(er-1);g+=Is/.02585*er}S(a,b,a,b,g);I(a,b,-(i0-g*v0));currents.push(c,i0+g*(trialV[a]-trialV[b]-v0));break}
+   case'op':{const vd=trialV[a]-trialV[b],G=c.pn>0?c.pn:1e4,th=Math.tanh(Math.max(-20,Math.min(20,G*vd/v))),k=G*(1-th*th),Go=.1;if(d){const r=(d-1)*m;matrix(r+d-1,Go);if(a)matrix(r+a-1,-Go*k);if(b)matrix(r+b-1,Go*k);rhs(d-1,Go*(v*th-k*vd))}break}
+   case'nm':case'pm':{const s=c.t=='nm'?1:-1,gg=a,dd=b,ss=d,vgs=s*(trialV[gg]-trialV[ss]),vds=s*(trialV[dd]-trialV[ss]),vo=vgs-v,be=c.pn>0?c.pn:.01;let id=0,gm=0,gd=0;
     if(vo>0){if(vds<vo){id=be*(vo*vds-vds*vds/2);gm=be*vds;gd=be*(vo-vds)}else{id=be/2*vo*vo;gm=be*vo}}
-    const q0=s*(id-gm*vgs-gd*vds),rw=(r,sg)=>{if(r){const o=(r-1)*m;if(gg)A[o+gg-1]+=sg*gm;if(dd)A[o+dd-1]+=sg*gd;if(ss)A[o+ss-1]-=sg*(gm+gd);z[r-1]-=sg*q0}};rw(dd,1);rw(ss,-1);c.cur=s*id;break}
-   case'dc':case'ac':case'sg':{const r=N-1+c.row,E=c.t=='dc'?v:c.t=='sg'?(c.pn||0)+v*wv(c.k,(c.fr*net.t)%1,(c.qn>0?c.qn:50)/100):(c.pn||0)+v*Math.sin(2*PI*c.fr*net.t+(c.qn||0)*PI/180);if(a){A[(a-1)*m+r]+=1;A[r*m+a-1]+=1}if(b){A[(b-1)*m+r]-=1;A[r*m+b-1]-=1}z[r]=E;A[r*m+r]-=(c.t=='dc'?c.pn:c.sn)||0;break}
-   case'npn':case'pnp':{const s=c.t=='npn'?1:-1,B=a,C=b,Em=d;let be=Math.min(s*(V[B]-V[Em]),.9),bc=Math.min(s*(V[B]-V[C]),.9);
+    const q0=s*(id-gm*vgs-gd*vds),rw=(r,sg)=>{if(r){const o=(r-1)*m;if(gg)matrix(o+gg-1,sg*gm);if(dd)matrix(o+dd-1,sg*gd);if(ss)matrix(o+ss-1,-sg*(gm+gd));rhs(r-1,-sg*q0)}};rw(dd,1);rw(ss,-1);currents.push(c,s*id);break}
+   case'dc':case'ac':case'sg':{const r=N-1+c.row,E=c.t=='dc'?v:c.t=='sg'?(c.pn||0)+v*wv(c.k,(c.fr*nextT)%1,(c.qn>0?c.qn:50)/100):(c.pn||0)+v*Math.sin(2*PI*c.fr*nextT+(c.qn||0)*PI/180);if(a){matrix((a-1)*m+r,1);matrix(r*m+a-1,1)}if(b){matrix((b-1)*m+r,-1);matrix(r*m+b-1,-1)}rhs(r,E);matrix(r*m+r,-seriesResistance(c));break}
+   case'npn':case'pnp':{const s=c.t=='npn'?1:-1,B=a,C=b,Em=d;let be=Math.min(s*(trialV[B]-trialV[Em]),.9),bc=Math.min(s*(trialV[B]-trialV[C]),.9);
     const Is=1e-14,Vt=.02585,ef=Math.exp(be/Vt),er=Math.exp(bc/Vt),i1=Is*(ef-1),i2=Is*(er-1),gf=Is/Vt*ef,gr=Is/Vt*er;
     const Ic=i1-2*i2,bf=c.pn>0?c.pn:100,Ib=i1/bf+i2,cx_=gf,cy_=-2*gr,bx_=gf/bf,by_=gr,c0=Ic-cx_*be-cy_*bc,b0=Ib-bx_*be-by_*bc;
-    tS(C,B,C,Em,s,c0,cx_,cy_);tS(B,B,C,Em,s,b0,bx_,by_);tS(Em,B,C,Em,s,-c0-b0,-cx_-bx_,-cy_-by_);c.cur=s*Ic;break}}}
-  solve();let md=0;for(let i=0;i<m;i++){if(x[i]!=x[i])x.fill(0);md=Math.max(md,Math.abs(x[i]-xp[i]))}
-  for(let n=1;n<N;n++){V[n]=x[n-1];if(Math.abs(V[n])>net.mv){net.mv=Math.abs(V[n]);net.mn=n}}if(md<2e-5)break;if(it==39&&net.q){net.fail++;net.md=md}}
+    tS(C,B,C,Em,s,c0,cx_,cy_);tS(B,B,C,Em,s,b0,bx_,by_);tS(Em,B,C,Em,s,-c0-b0,-cx_-bx_,-cy_-by_);currents.push(c,s*Ic);break}}}
+function solveStep(dt,nextT){
+ trialV.set(V);xp.set(x);
+ let md=0;
+ for(let it=0;it<(net.q?40:1);it++){
+  let result=assemble(dt,nextT);
+  if(result!==solved)return result;
+  result=solve();
+  if(result!==solved)return result;
+  md=0;
+  for(let i=0;i<m;i++)md=Math.max(md,Math.abs(trialX[i]-xp[i]));
+  for(let n=1;n<N;n++)trialV[n]=trialX[n-1];
+  if(!net.q||md<convergenceTolerance)return solved;
+  xp.set(trialX);
+ }
+ net.fail++;net.md=md;
+ return notConverged;
+}
+function step(){
+ const dt=net.dt,nextT=net.t+dt;
+ if(!validNumber(dt)||!Number.isFinite(nextT)||nextT<=net.t)return net.status=invalidParameters;
+ net.status=solveStep(dt,nextT);
+ if(net.status!==solved)return net.status;
+
+ net.t=nextT;
+ sc++;
+ x.set(trialX);V.set(trialV);
+ for(let i=0;i<currents.length;i+=2)currents[i].cur=currents[i+1];
+ for(let n=1;n<N;n++)if(Math.abs(V[n])>net.mv){net.mv=Math.abs(V[n]);net.mn=n}
  const k=net.k;for(const c of comps){const a=c.na,b=c.nb,d=c.nc,e=c.ne,v=V[a]-V[b];
   if(c.t=='c')c.vp=v;else if(c.t=='l')c.ip+=dt/c.val*v;else if(c.t=='tr'){const v2=V[d]-V[e];c.ip+=c.g[0]*v+c.g[1]*v2;c.is+=c.g[1]*v+c.g[2]*v2}
   else if(c.t=='vm'||c.t=='am'||c.t=='om'||c.t=='lg'){const r=c.t=='vm'?v:c.t=='lg'?V[a]:v*1e3;c.av=c.av*k+r*(1-k);c.sq=c.sq*k+r*r*(1-k)}
@@ -116,7 +262,9 @@ function step(){sc++;const dt=net.dt;net.t+=dt;
   else if(c.t=='tm'){const n=c.nd,g=V[n[1]],vc=V[n[7]]-g,t1=V[n[2]]-g,t2=V[n[3]]-g;if(V[n[0]]-g<1.5||V[n[6]]-g<.7)c.qs=0;else{if(t2>vc)c.qs=0;if(t1<vc/2)c.qs=1}}else if(c.t=='bz')c.bv=(c.bv||0)*k+Math.abs(v)*(1-k);else if(c.t=='dff'){const ck=V[b]>c.val/2;if(ck&&!c.pc)c.st=V[a]>c.val/2?1:0;c.pc=ck}else if(c.t=='fu'&&!c.bl){const i=v*100;c.ht=Math.max(0,(c.ht||0)+dt*((i/c.val)**2-1)*20);if(c.ht>1)c.bl=1}else if(c.t=='rl'){const av=Math.abs(v);if(av>c.val)c.on=1;else if(av<c.val*.4)c.on=0}
   else if(c.t=='mo'){const K=c.val/300;c.w+=dt*((v-K*c.w)/(c.pn>0?c.pn:2)/(.165*K)-.303*c.w);c.ang+=c.w*dt*.05}else if(c.t=='led')c.gl=(c.gl||0)*k+Math.min(1,Math.max(0,c.cur||0)/.01)*(1-k);
   else if(c.t=='os'&&net.t>=c.nt){c.nt=Math.max(c.nt+c.iv,net.t);const y=V[a];if(c.ti>=NS){c.wt++;if((c.py<=c.tl&&y>c.tl)||c.wt>NS*2){c.ti=0;c.wt=0}}if(c.ti<NS){c.ta[c.ti]=y;c.tb[c.ti]=V[b];c.ti++}c.py=y}
-  if(!(sc&3))pk(c,v)}}
+  if(!(sc&3))pk(c,v)}
+ return solved;
+}
 function pk(c,v){const t=c.t,av=v<0?-v:v;let i=0,p=0,vm=av;
  if(t=='r'||t=='lamp'){i=av/c.val;p=av*i}else if(t=='c'){}else if(t=='l')i=Math.abs(c.ip);else if(t=='tr')i=Math.max(Math.abs(c.ip),Math.abs(c.is));
  else if(t=='d'||t=='sd'||t=='led'||t=='zd'){i=Math.abs(c.cur||0);p=av*i;vm=v<0?av:0}
@@ -129,37 +277,48 @@ function setup(P){const cs=P.comps;let nv=0;
  cs.forEach(c=>{c.na=c.nd[0];c.nb=c.nd[1];c.nc=c.nd[2];c.ne=c.nd[3];c.row=(c.t=='dc'||c.t=='ac'||c.t=='sg')?nv++:-1});
  const dt=P.dt,M=P.N-1+nv;
  cs.forEach(c=>{if(c.t=='os'){c.iv=Math.max(dt,c.val*10/NS);c.nt=0}if(c.t=='tr'){const n=c.val,L2=1/(n*n),Mu=(c.pn>0&&c.pn<1?c.pn:.995)*Math.sqrt(L2),d=L2-Mu*Mu;c.g=[dt*L2/d,-dt*Mu/d,dt/d]}});
- return{id:P.gid,comps:cs,gn:P.gn,N:P.N,m:M,A:new Float64Array(M*M),z:new Float64Array(M),x:new Float64Array(M),xp:new Float64Array(M),V:new Float64Array(P.N),
-  net:{fail:0,lag:0,mv:0,md:0,mn:0,dt,q:P.q,k:Math.exp(-dt/.04),kp:Math.exp(-4*dt/.3),t:P.t}}}
-function use(G){comps=G.comps;N=G.N;m=G.m;A=G.A;z=G.z;x=G.x;xp=G.xp;V=G.V;net=G.net}
-function pack(G,scan){const n=SF.length,cs=G.comps,a=new Float64Array(cs.length*n),sp=[];
+ const x=new Float64Array(M),V=new Float64Array(P.N);
+ if(P.x){x.set(P.x);V.set(x.subarray(0,P.N-1),1)}
+ return{id:P.gid,comps:cs,gn:P.gn,N:P.N,m:M,roots:new Int32Array(P.N),A:new Float64Array(M*M),z:new Float64Array(M),
+  x,xp:new Float64Array(M),V,trialX:new Float64Array(M),trialV:new Float64Array(P.N),
+  workA:new Float64Array(M*M),workZ:new Float64Array(M),
+  net:{status:P.status,fail:0,lag:0,mv:0,md:P.md??0,mn:0,dt,q:P.q,k:Math.exp(-dt/.04),kp:Math.exp(-4*dt/.3),t:P.t}}}
+function use(G){comps=G.comps;N=G.N;m=G.m;roots=G.roots;A=G.A;z=G.z;x=G.x;xp=G.xp;V=G.V;net=G.net;
+ trialX=G.trialX;trialV=G.trialV;workA=G.workA;workZ=G.workZ}
+function pack(G,scan,progressed,catchingUp){const n=SF.length,cs=G.comps,a=new Float64Array(cs.length*n),sp=[];
  for(let i=0;i<cs.length;i++){const c=cs[i],o=i*n;
   for(let j=0;j<n;j++){const k=SF[j];a[o+j]=k=='ix'?(c.row>=0?x[N-1+c.row]:0):(+c[k]||0)}
-  if(c.t=='os'){let m1=1e9,x1=-1e9;for(let q=0;q<NS;q++){const p=c.ta[q];if(p<m1)m1=p;if(p>x1)x1=p}c.tl=x1-m1>1e-3?(x1+m1)/2:0;sp.push([i,c.ta,c.tb])}
+  if(c.t=='os'){if(progressed){let m1=1e9,x1=-1e9;for(let q=0;q<NS;q++){const p=c.ta[q];if(p<m1)m1=p;if(p>x1)x1=p}c.tl=x1-m1>1e-3?(x1+m1)/2:0}sp.push([i,c.ta,c.tb])}
   if(scan)c.pi=c.pv=0}
- return{gid:G.id,t:net.t,a,sp}}
+ return{gid:G.id,t:net.t,status:net.status,md:net.md,x:catchingUp||rejected(net.status)?x.slice():null,a,sp}}
 return function(msg){
  if(msg.k=='load'){groups=msg.groups.map(setup);gmap={};groups.forEach(G=>gmap[G.id]=G)}
  else if(msg.k=='stop'){groups=[];gmap={}}
  else if(msg.k=='poke'){const G=gmap[msg.gid];if(G){const c=G.comps[msg.li];for(const k in msg.d)if(msg.d[k]!==undefined)c[k]=msg.d[k]}}
  else if(msg.k=='adv'){const t0=performance.now(),s0=sc,out=[];let lag=0,fail=0,md=0,mv=0,bn=0;
-  for(const G of groups){use(G);const tg=msg.tg;let i=0;
-   while(net.t<tg){step();if((++i&7)==0&&performance.now()-t0>msg.bud)break}
-   if(net.t<tg-net.dt)lag=1;
+  for(const G of groups){use(G);const tg=msg.tg,start=net.t;let i=0;
+   // Keep the snapshot if the island started off the clock, even if it recovers in this batch.
+   const catchingUp=rejected(net.status)||start<msg.clock;
+   while(net.t<tg){
+    if(step()!==solved)break;
+    if((++i&7)==0&&performance.now()-t0>msg.bud)break
+   }
+   if(!rejected(net.status)&&net.t<tg-net.dt)lag=1;
    if(net.fail){fail+=net.fail;md=net.md;net.fail=0}
    if(net.mv>mv){mv=net.mv;bn=G.gn[net.mn]|0}
-   out.push(pack(G,msg.sc));if(msg.sc)net.mv=0}
+   out.push(pack(G,msg.sc,net.t!==start,catchingUp));if(msg.sc)net.mv=0}
   post({k:'res',gen:msg.gen,g:out,busy:performance.now()-t0,steps:sc-s0,lag,fail,md,mv,bn})}}}
 
 /* ---------- farm: cuts the circuit into sections and spreads them over the CPU cores ---------- */
 const WBUD=30;
-const farm={ws:[],mode:(typeof Worker=='function'&&typeof Blob=='function'&&typeof URL=='function'&&URL.createObjectURL)?'worker':'inline',gen:0,pend:0,dirty:1,gs:[],gt:[],act:[],eng:null,url:'',alive:0,t0:0,sf:0,wb:0,rl:0,note:''};
+const farm={ws:[],mode:(typeof Worker=='function'&&typeof Blob=='function'&&typeof URL=='function'&&URL.createObjectURL)?'worker':'inline',gen:0,pend:0,dirty:1,gs:[],clockGroups:[],act:[],eng:null,url:'',alive:0,t0:0,sf:0,wb:0,rl:0,note:''};
 const nwFor=n=>farm.mode=='worker'?Math.max(1,Math.min(CORES-1,16,n)):1;
 function farmInfo(){const n=farm.gs.length,w=nwFor(n);return(n?M('farm',{n,s:n>1?'s':'',w,s2:w>1?'s':''}):'')+(farm.note?'. '+farm.note:'')}
 function groupize(){const uf=new Int32Array(N);for(let i=0;i<N;i++)uf[i]=i;
  const f=a=>{while(uf[a]!=a)a=uf[a]=uf[uf[a]];return a},gm=new Map(),out=[];
  comps.forEach(c=>{let r=-1;for(const k of c.nd)if(k){if(r<0)r=k;else uf[f(k)]=f(r)}});
- comps.forEach(c=>{c.gi=-1;let r=-1;for(const k of c.nd)if(k){r=f(k);break}if(r<0)return;
+ comps.forEach((c,ci)=>{c.gi=-1;let r=-1;for(const k of c.nd)if(k){r=f(k);break}
+  if(r<0){if(c.row<0&&validParameters(c))return;r=-(ci+1)}
   let g=gm.get(r);if(!g){g={id:out.length,comps:[],nodes:new Set()};gm.set(r,g);out.push(g)}
   c.gi=g.id;c.li=g.comps.length;g.comps.push(c);c.nd.forEach(k=>{if(k)g.nodes.add(k)})});
  out.forEach(g=>{g.gn=[0].concat([...g.nodes].sort((a,b)=>a-b));g.loc=new Map();g.gn.forEach((k,i)=>g.loc.set(k,i));g.N=g.gn.length;
@@ -171,10 +330,11 @@ function farmInv(){farm.gen++;farm.pend=0;farm.dirty=1}
 function farmStop(){farmInv();farm.ws.forEach(w=>w.postMessage({k:'stop'}));if(farm.eng)farm.eng({k:'stop'})}
 function farmFail(e){if(farm.mode!='worker')return;farm.mode='inline';farm.note='Multi-core unavailable ('+(e||'workers blocked')+'): running on one thread';
  farm.ws.forEach(w=>{try{w.terminate()}catch(_){}});farm.ws=[];farm.eng=null;farmInv();if(net){try{ds=statics();render()}catch(_){}}}
-function farmSpawn(n){try{if(!farm.url)farm.url=URL.createObjectURL(new Blob(['const SIMK='+JSON.stringify(SIMK)+';const E=('+Engine+')(function(m){self.postMessage(m)});self.onmessage=function(e){E(e.data)};'],{type:'text/javascript'}));
+function farmSpawn(n){try{if(!farm.url)farm.url=URL.createObjectURL(new Blob(['const SIMK='+JSON.stringify(SIMK)+';'+rejected+';'+validNumber+';'+validParameters+';const E=('+Engine+')(function(m){self.postMessage(m)});self.onmessage=function(e){E(e.data)};'],{type:'text/javascript'}));
  while(farm.ws.length<n){const w=new Worker(farm.url);w.onmessage=e=>onRes(e.data);w.onerror=e=>{if(e&&e.preventDefault)e.preventDefault();farmFail(e&&e.message)};farm.ws.push(w)}}catch(e){farmFail(e&&e.message)}}
-function farmPayload(g){return{gid:g.id,N:g.N,dt:g.dt,q:g.q,t:net.t,gn:g.gn,comps:g.comps.map(c=>{const r=Object.assign({},c);r.nd=c.nd.map(k=>k?g.loc.get(k):0);r.ft=0;r.sel=0;return r})}}
-function farmLoad(){farm.gen++;farm.pend=0;const gs=farm.gs;farm.gt=gs.map(()=>net.t);farm.act=[];
+function farmPayload(g){const preserve=rejected(g.status)||g.t<net.t;
+ return{gid:g.id,N:g.N,dt:g.dt,q:g.q,t:preserve?g.t:net.t,status:g.status??null,x:preserve?g.x:null,md:g.md,gn:g.gn,comps:g.comps.map(c=>{const r=Object.assign({},c);r.nd=c.nd.map(k=>k?g.loc.get(k):0);r.ft=0;r.sel=0;return r})}}
+function farmLoad(){farm.gen++;farm.pend=0;const gs=farm.gs;farm.act=[];
  if(!gs.length){farm.dirty=0;return}
  if(farm.mode=='worker')farmSpawn(nwFor(gs.length));
  if(farm.mode!='worker'&&!farm.eng)farm.eng=Engine(onRes);
@@ -186,24 +346,34 @@ function farmLoad(){farm.gen++;farm.pend=0;const gs=farm.gs;farm.gt=gs.map(()=>n
  if(farm.mode=='worker')farm.ws.forEach((w,i)=>{if(i>=nw)w.postMessage({k:'stop'})})}
 function farmPump(){if(farm.dirty)farmLoad();if(!farm.gs.length)return;const now=performance.now();
  if(farm.pend>0){if(farm.mode=='worker'&&!farm.alive&&now-farm.t0>4000)farmFail('workers did not start');return}
- const el=Math.min(now-lt,100),tg=net.t+el/1000*sp();lt=now;farm.t0=now;farm.sf=++dtk%15==0;
+ const clock=net.t,el=Math.min(now-lt,100),tg=clock+el/1000*sp();lt=now;farm.t0=now;farm.sf=++dtk%15==0;
+ // Catching up to the shared clock is independent of accepting a step.
+ farm.clockGroups=farm.gs.filter(g=>!rejected(g.status)&&(g.t??clock)>=clock);
  farm.pend=farm.act.length;const gen=farm.gen,bud=farm.mode=='worker'?WBUD:BUD,sf=farm.sf;
- farm.act.forEach(a=>{if(gen==farm.gen)a.send({k:'adv',gen,tg,bud,sc:sf})});
+ farm.act.forEach(a=>{if(gen==farm.gen)a.send({k:'adv',gen,clock,tg,bud,sc:sf})});
  if(farm.mode!='worker')bz+=performance.now()-now}
 function onRes(m){if(m.gen!==farm.gen)return;const r0=performance.now(),n=SF.length;farm.alive=1;
- for(const r of m.g){const g=farm.gs[r.gid];if(!g)continue;farm.gt[r.gid]=r.t;const a=r.a;
+ for(const r of m.g){const g=farm.gs[r.gid];if(!g)continue;g.status=r.status;g.t=r.t;g.x=r.x;g.md=r.md;const a=r.a;
   g.comps.forEach((c,i)=>{const o=i*n;for(let j=0;j<n;j++){const k=SF[j];if(k=='on'&&c.t!='rl')continue;c[k]=a[o+j]}});
   r.sp.forEach(s=>{const c=g.comps[s[0]];c.ta.set(s[1]);c.tb.set(s[2])})}
  farm.rl|=m.lag;net.fail+=m.fail;if(m.fail)net.md=m.md;if(m.mv>net.mv){net.mv=m.mv;net.bn=m.bn}sc+=m.steps;farm.wb+=m.busy;
- if(--farm.pend<=0){farm.pend=0;net.t=Math.min(...farm.gt);if(farm.rl)net.lag++;farm.rl=0;if(farm.sf)dyn();dirty()}
+ if(--farm.pend<=0){
+  farm.pend=0;
+  const running=farm.clockGroups.filter(g=>!rejected(g.status)).map(g=>g.t);
+  const time=running.length?Math.min(...running):Math.max(...farm.gs.map(g=>g.t));
+  net.t=Math.max(net.t,time);
+  if(farm.rl)net.lag++;farm.rl=0;
+  if(farm.sf)dyn();else if(syncUnsolvable(dd))render();
+  dirty()
+ }
  if(farm.mode=='worker')bz+=performance.now()-r0}
 function poke(c){if(!run||!(c.gi>=0))return;const g=farm.gs[c.gi];if(!g||!g.send)return;const d={};
- if(c.t=='sw'||c.t=='bt'||c.t=='nb'||c.t=='sp')d.on=c.on;if(c.pp!==undefined)d.pp=c.pp;if(c.rv!==undefined)d.rv=c.rv;g.send({k:'poke',gid:g.id,li:c.li,d})}
+ if(c.t=='sw'||c.t=='bt'||c.t=='nb'||c.t=='sp')d.on=c.on;if(hasLiveValue(c))d.invalidLive=!validLiveValue(c);if(c.pp!==undefined)d.pp=c.pp;if(c.rv!==undefined)d.rv=c.rv;g.send({k:'poke',gid:g.id,li:c.li,d})}
 function rd(c){if(c.t=='mo')return Math.round(c.w*9.549)+' rpm';if(c.t=='lg')return c.av>c.val?'HIGH':'LOW';const av=c.av,rm=Math.sqrt(c.sq),ac=Math.sqrt(Math.max(0,c.sq-av*av));
  if(c.t=='om')return av>1e8?'OL':fm(av,'Ω');const u=c.t=='vm'?'V':'A';return ac>.02*rm&&ac>1e-6?fm(rm,u)+' rms':fm(av,u)}
 const CORES=navigator.hardwareConcurrency||1,BUD=CORES>1?22:10;
-function tick(){if(dirtyNet){build();dirtyNet=false}if(!run||pz||!net||!m)return;farmPump()}
-function setRun(r){const was=run;run=r;pz=0;lt=performance.now();if(r&&!was){comps.forEach(c=>{c.on0=c.on});clrF();farmInv()}if(was&&!r){farmStop();resetSim();dd=[];if(net)render();if(au)snd(0,0)}if(r)setTool('sel');document.querySelectorAll('aside button,#wb,#rot,#del,#un,#re,#ex,#cp,#ps,#mh,#mv').forEach(b=>b.disabled=r);buildPal();selUI();clearInterval(timer);if(r)timer=setInterval(tick,33);$('run').textContent=r?'Pause':'Run';$('run').className=r?'on':'';dirty()}
+function tick(){if(dirtyNet){build();dirtyNet=false}if(!run||pz||!net)return;farmPump()}
+function setRun(r){const was=run;run=r;pz=0;lt=performance.now();if(r&&!was){comps.forEach(c=>{c.on0=c.on});clrF();farmInv()}if(was&&!r){farmStop();farm.gs.forEach(g=>{g.status=null;g.x=null});resetSim();dd=[];if(net)render();if(au)snd(0,0)}if(r)setTool('sel');document.querySelectorAll('aside button,#wb,#rot,#del,#un,#re,#ex,#cp,#ps,#mh,#mv').forEach(b=>b.disabled=r);buildPal();selUI();clearInterval(timer);if(r)timer=setInterval(tick,33);$('run').textContent=r?'Pause':'Run';$('run').className=r?'on':'';dirty()}
 /* ---------- drawing ---------- */
 const dirty=()=>{if(!raf)raf=requestAnimationFrame(draw)};
 function Pp(a){cx.moveTo(a[0],a[1]);for(let i=2;i<a.length;i+=2)cx.lineTo(a[i],a[i+1])}
@@ -295,7 +465,7 @@ addEventListener('keydown',e=>{if((e.target.tagName=='INPUT'&&e.target.type!='ra
  if((e.ctrlKey||e.metaKey)&&k.length==1&&'cxvd'.includes(k)){e.preventDefault();({c:copySel,x:()=>{copySel();del()},v:()=>pasteClip(),d:()=>{copySel();pasteClip(1)}})[k]()}else if((e.ctrlKey||e.metaKey)&&(k=='z'||k=='y')){e.preventDefault();(k=='y'||e.shiftKey)?redo():undo()}else if(k=='delete'||k=='backspace')del();else if(k=='r')e.shiftKey?grp('l'):rotSel();else if(k=='m'&&!e.ctrlKey&&!e.metaKey){T[tool]?(pmir^=1,dirty()):grp(e.shiftKey?'v':'h')}else if(k=='w')setTool(tool=='wire'?'sel':'wire');else if(k=='escape'){if(wst&&!aw)wst=null;else setTool('sel');dirty()}
  else if(k==' '){e.preventDefault();togRun()}else if(k=='a'&&(e.ctrlKey||e.metaKey)){e.preventDefault();comps.forEach(c=>c.sel=1);wires.forEach(w=>w.sel=1);selUI();dirty()}});
 $('run').onclick=togRun;$('stp').onclick=()=>{if(run)setRun(false)};$('wb').onclick=()=>setTool(tool=='wire'?'sel':'wire');$('rot').onclick=rotSel;$('del').onclick=del;
-$('rst').onclick=()=>{clrF();comps.forEach(c=>{c.vp=c.ip=c.is=c.av=c.sq=c.gl=c.w=c.ang=0;c.bl=c.ht=0;c.st=0;c.pc=0;c.cnt=0;c.qs=0;c.bv=0;if(c.t=='rl')c.on=0;if(c.t=='c')c.vp=c.qn||0;if(c.t=='l')c.ip=c.qn||0;if(c.ta){c.ta.fill(0);c.tb.fill(0);c.nt=0;c.ti=NS}});if(net){net.t=0;farmInv()}dirty()};
+$('rst').onclick=()=>{clrF();comps.forEach(c=>{c.vp=c.ip=c.is=c.av=c.sq=c.gl=c.w=c.ang=0;c.bl=c.ht=0;c.st=0;c.pc=0;c.cnt=0;c.qs=0;c.bv=0;if(c.t=='rl')c.on=0;if(c.t=='c')c.vp=validNumber(c.qn)?c.qn:0;if(c.t=='l')c.ip=validNumber(c.qn)?c.qn:0;if(c.ta){c.ta.fill(0);c.tb.fill(0);c.nt=0;c.ti=NS}});if(net){net.t=0;farm.gs.forEach(g=>{g.status=null;g.x=null});farmInv()}dirty()};
 $('val').oninput=e=>{if(!vp){push();vp=1}comps.forEach(c=>{if(c.sel)c.v=e.target.value});mark()};$('frq').oninput=e=>{comps.forEach(c=>{if(c.sel&&(c.t=='ac'||c.t=='pot'||c.t=='os'))c.f=e.target.value});mark()};
 function ex(){comps=[mk('dc',100,200),mk('sw',200,120),mk('r',320,120),mk('c',400,200,1),mk('vm',480,200,1),mk('gnd',100,300)];
  wires=[[100,160,100,120],[100,120,160,120],[240,120,280,120],[360,120,400,120],[400,120,400,160],[400,120,480,120],[480,120,480,160],[100,240,100,300],[400,240,400,280],[400,280,100,280],[480,240,480,280],[480,280,400,280]].map(a=>({x1:a[0],y1:a[1],x2:a[2],y2:a[3]}));
@@ -315,7 +485,7 @@ function undo(){if(!run&&hist.length){fut.push(snap());load(hist.pop())}}
 function redo(){if(!run&&fut.length){hist.push(snap());load(fut.pop())}}
 $('un').onclick=undo;$('re').onclick=redo;
 const NS=200;
-const SIMK={NS,NL,LC,SF:['vp','ip','is','av','sq','gl','cnt','pc','st','qs','bv','ht','bl','w','ang','cur','pi','pv','ia','pw','on','ix']};
+const SIMK={NS,NL,LC,solver:SPEC.S,status:{solved:0,unsolvable:1,invalidParameters:2,notConverged:3},SF:['vp','ip','is','av','sq','gl','cnt','pc','st','qs','bv','ht','bl','w','ang','cur','pi','pv','ia','pw','on','ix']};
 const SF=SIMK.SF;
 function sp(){return Math.pow(10,($('spd').value-50)/40)}
 $('spd').oninput=()=>{$('sx').textContent=+sp().toPrecision(2)+'×'};
@@ -356,8 +526,21 @@ function statics(){const o=[],nm=c=>c.n||c.t,deg=new Int32Array(N),uf=Array.from
  if(dang.length)o.push(['w',M('dangling',{list:dang.slice(0,K.dm).join(', '),more:dang.length>K.dm?'...':''})]);
  if(hasG&&fl.length)o.push(['w',M('noDcPath',{list:fl.slice(0,K.nm).join(', ')})]);
  o.push(['i',M('info',{parts:comps.length,nodes:N-1,dt:fm(net.dt,'s'),newton:net.q?M('newton'):'',farm:farmInfo()})]);return o}
+function syncUnsolvable(diagnostics){
+ const message=SPEC.S.unsolvableMessage,index=diagnostics.findIndex(([,text])=>text===message);
+ const unsolvable=farm.gs.some(g=>g.status===SIMK.status.unsolvable);
+ if(unsolvable&&index<0){diagnostics.push(['e',message]);return true}
+ if(!unsolvable&&index>=0){diagnostics.splice(index,1);return true}
+ return false;
+}
 function dyn(){if(!net)return;const o=[];{const bz=comps.find(c=>c.t=='bz'&&c.bv>2);if(bz||au)snd(!!bz&&!pz,bz?bz.fr:0)}if(qa&&net.lag>5&&qs<4){qs*=2;dirtyNet=true}
- if(net.fail)o.push(['e',M('noConverge',{n:net.fail,md:fm(net.md,'V')})]);
+ syncUnsolvable(o);
+ if(farm.gs.some(g=>g.status===SIMK.status.invalidParameters))o.push(['w',SPEC.S.invalidParametersMessage]);
+ const stalled=farm.gs.filter(g=>g.status===SIMK.status.notConverged);
+ if(net.fail||stalled.length){
+  const n=net.fail||stalled.length,md=net.fail?net.md:Math.max(...stalled.map(g=>g.md));
+  o.push(['e',M('noConverge',{n,md:fm(md,'V')})]);
+ }
  if(net.lag>K.lf)o.push(['w',M('lag',{hint:qa?(qs>1?M('lagHintAuto'):''):M('lagHintManual')})]);
  if(net.mv>K.nv)o.push(['e',M('nodeVoltage',{v:fm(net.mv,'V')})]);
  comps.forEach(c=>{const n=c.n||c.t;if(c.row>=0&&Math.abs(c.ix||0)>K.sr)o.push(['e',M('sourceRunaway',{name:n,i:fm(Math.abs(c.ix||0),'A')})]);
@@ -370,8 +553,8 @@ let bz=0,sc=0,lw=performance.now();
 setInterval(()=>{const n=performance.now(),dt=n-lw,cpu=Math.min(100,bz/dt*100),pm=performance.memory;bz=0;lw=n;const sps=Math.round(sc*1000/dt);sc=0;
  const nt=run&&farm.mode=='worker'?farm.act.length:0,wl=nt?Math.min(100,farm.wb/dt/nt*100):0;farm.wb=0;
  $('hw').textContent='CPU: UI '+cpu.toFixed(0)+'%'+(nt?'  +  '+nt+' sim thread'+(nt>1?'s':'')+' avg '+wl.toFixed(0)+'%':'')+'  |  RAM: '+(pm?(pm.usedJSHeapSize/1048576).toFixed(0)+' MB':'n/a in this browser')+'  |  '+(run?sps+' steps/s':'idle')+'  |  cores: '+CORES+'  |  step '+(net?fm(net.dt,'s'):'-')+'  |  spec '+SPEC.h.slice(0,8)},1000);
-function projTxt(){return JSON.stringify(Object.assign({app:'CosLog',ver:1},SEED!=24301?{seed:SEED}:{},JSON.parse(snap()),{view}),null,1)}
-function loadProj(t){const o=JSON.parse(t);if(!Array.isArray(o.c)||!Array.isArray(o.w))throw 0;{const sd=typeof o.seed=='string'?Number(o.seed):o.seed;SEED=Number.isSafeInteger(sd)&&sd>=0?sd:24301}const wn=[];if(o.app!==undefined&&o.app!='CosLog'&&o.app!='CircuitLite')wn.push('Unrecognised app "'+o.app+'"');if(o.ver>1)wn.push('This file was saved by a newer CosLog');if(o.seed!==undefined&&o.seed!==null&&!(Number.isSafeInteger(typeof o.seed=='string'?Number(o.seed):o.seed)&&(typeof o.seed=='string'?Number(o.seed):o.seed)>=0))wn.push('Unreadable tolerance seed; using the default');
+function projTxt(){return JSON.stringify(Object.assign({app:'CosLog',ver:1},SEED!=SPEC.T?{seed:SEED}:{},JSON.parse(snap()),{view}),null,1)}
+function loadProj(t){const o=JSON.parse(t);if(!Array.isArray(o.c)||!Array.isArray(o.w))throw 0;{const sd=typeof o.seed=='string'?Number(o.seed):o.seed;SEED=Number.isSafeInteger(sd)&&sd>=0?sd:SPEC.T}const wn=[];if(o.app!==undefined&&o.app!='CosLog'&&o.app!='CircuitLite')wn.push('Unrecognised app "'+o.app+'"');if(o.ver>1)wn.push('This file was saved by a newer CosLog');if(o.seed!==undefined&&o.seed!==null&&!(Number.isSafeInteger(typeof o.seed=='string'?Number(o.seed):o.seed)&&(typeof o.seed=='string'?Number(o.seed):o.seed)>=0))wn.push('Unreadable tolerance seed; using the default');
 if(run)setRun(false);push();load(JSON.stringify(o));if(skipped.length)wn.push('Skipped '+skipped.length+' unknown part(s): '+[...new Set(skipped)].join(', ')+' (made with a newer or different CosLog)');if(wn.length)flash(wn.join('; '),9000);if(o.view&&o.view.z)view=o.view;dirty()}
 const pmsg=m=>{$('pmsg').textContent=m},py=()=>window.pywebview&&pywebview.api;
 $('sv').onclick=()=>{$('pt').value=projTxt();pmsg('Copy or download to keep your project.');$('pj').hidden=false};
@@ -418,7 +601,7 @@ function junc(){const d={},add=(x,y,n)=>{const k=x+','+y;d[k]=(d[k]||0)+n};
  const pts=Object.keys(d).map(k=>k.split(',').map(Number));
  ws.forEach(w=>pts.forEach(p=>{if(onSeg(p,w)&&!((p[0]==w.x1&&p[1]==w.y1)||(p[0]==w.x2&&p[1]==w.y2)))add(p[0],p[1],2)}));
  return Object.keys(d).filter(k=>d[k]>2).map(k=>k.split(',').map(Number))}
-function resetSim(){comps.forEach(c=>{c.vp=c.ip=c.is=c.av=c.sq=c.gl=c.w=c.ang=0;c.bl=c.ht=0;c.st=0;c.pc=0;c.cnt=0;c.qs=0;c.bv=0;c.pi=c.pv=c.pw=c.ia=0;if(c.t=='rl')c.on=0;if(c.t=='c')c.vp=c.qn||0;if(c.t=='l')c.ip=c.qn||0;if(c.ta){c.ta.fill(0);c.tb.fill(0);c.nt=0;c.ti=NS}if(c.on0!==undefined)c.on=c.on0});if(net){net.t=0;net.fail=0;net.lag=0;net.mv=0}}
+function resetSim(){comps.forEach(c=>{c.vp=c.ip=c.is=c.av=c.sq=c.gl=c.w=c.ang=0;c.bl=c.ht=0;c.st=0;c.pc=0;c.cnt=0;c.qs=0;c.bv=0;c.pi=c.pv=c.pw=c.ia=0;if(c.t=='rl')c.on=0;if(c.t=='c')c.vp=validNumber(c.qn)?c.qn:0;if(c.t=='l')c.ip=validNumber(c.qn)?c.qn:0;if(c.ta){c.ta.fill(0);c.tb.fill(0);c.nt=0;c.ti=NS}if(c.on0!==undefined)c.on=c.on0});if(net){net.t=0;net.fail=0;net.lag=0;net.mv=0}}
 function togRun(){if(!run)setRun(true);else{pz=!pz;lt=performance.now();$('run').textContent=pz?'Resume':'Pause';if(pz&&au)snd(0,0);dirty()}}
 function snd(on,f){try{if(!au){const C=window.AudioContext||window.webkitAudioContext;au={c:new C()};au.o=au.c.createOscillator();au.g=au.c.createGain();au.g.gain.value=0;au.o.type='square';au.o.connect(au.g);au.g.connect(au.c.destination);au.o.start()}if(au.c.state=='suspended')au.c.resume();au.o.frequency.value=f||2000;au.g.gain.value=on?.04:0}catch(e){}}
 function buildPal(){const P=$('pal'),q=$('srch').value.trim().toLowerCase(),st=P.scrollTop;P.innerHTML='';let n=0;

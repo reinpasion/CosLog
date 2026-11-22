@@ -1,6 +1,6 @@
 //! Static (pre-run) and dynamic (runtime) diagnostics, and fault highlighting
 //! (port of the JS `statics`, `dyn`, `chk`, `scan`).
-use crate::engine::{FrameStats, Sim};
+use crate::engine::{FrameStats, Sim, SolveStatus};
 use crate::kind::Kind;
 use crate::netlist::{build, groupize, Part};
 use crate::project::{Project, Wire};
@@ -136,10 +136,29 @@ pub fn check_part(c: &Part) -> Option<(Level, String)> {
     None
 }
 
+/// Refresh the singular-matrix error independently of the periodic diagnostics scan.
+pub fn sync_unsolvable(sim: &Sim, diagnostics: &mut Vec<Diag>) {
+    let entry = diagnostics.iter().position(|d| d.msg == spec::UNSOLVABLE_MESSAGE);
+    let unsolvable = sim.islands.iter().any(|i| i.solve_status == Some(SolveStatus::Unsolvable));
+    match (entry, unsolvable) {
+        (None, true) => diagnostics.push(dg(Level::Error, spec::UNSOLVABLE_MESSAGE)),
+        (Some(i), false) => { diagnostics.remove(i); }
+        _ => {}
+    }
+}
+
 /// Runtime diagnostics + fault marking. `now` is wall-clock milliseconds; faults persist 3 s.
 pub fn dynamic(sim: &mut Sim, proj: &Project, faults: &mut Faults, acc: &DynAcc, qa: bool, qs: f64, now: f64) -> Vec<Diag> {
     let mut o = vec![];
-    if acc.fail > 0 { o.push(dg(Level::Error, spec::msg("noConverge", &[("n", &acc.fail.to_string()), ("md", &fm(acc.md, "V"))]))); }
+    sync_unsolvable(sim, &mut o);
+    if sim.islands.iter().any(|i| i.solve_status == Some(SolveStatus::InvalidParameters)) {
+        o.push(dg(Level::Warn, spec::INVALID_PARAMETERS_MESSAGE));
+    }
+    let stalled = sim.islands.iter().filter(|i| i.solve_status == Some(SolveStatus::NotConverged));
+    let (count, md) = if acc.fail > 0 { (acc.fail, acc.md) } else {
+        stalled.fold((0, 0.0_f64), |(count, md), i| (count + 1, md.max(i.md)))
+    };
+    if count > 0 { o.push(dg(Level::Error, spec::msg("noConverge", &[("n", &count.to_string()), ("md", &fm(md, "V"))]))); }
     if acc.lag as f64 > spec::LAG_WARN_FRAMES {
         let hint = if qa { if qs > 1.0 { spec::msg("lagHintAuto", &[]) } else { String::new() } } else { spec::msg("lagHintManual", &[]) };
         o.push(dg(Level::Warn, spec::msg("lag", &[("hint", &hint)])));

@@ -4,7 +4,7 @@
 //!   hash             print the spec hash embedded in both editions
 //!   minify [FILE]    write the compact runtime spec used by CosLog Y (default: stdout)
 //!   build-y          inject the compact spec into coslog-y/src/template.html and write
-//!                    coslog-y/CosLog-Y.html, failing above the 100 KB budget
+//!                    both web entry points, failing at or above the 100 KB budget
 //!
 //! The repo root is found by walking up from the current directory until `spec/parts.json` exists.
 use serde_json::{json, Map, Value};
@@ -170,7 +170,7 @@ fn compact(s: &Value, h: &str) -> Value {
     let led: Map<String, Value> = s["ledColors"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), json!([v["is"], v["rgb"]]))).collect();
     let d = &s["diagnostics"];
     let k = json!({ "sa": d["sourceShortCurrentA"], "sr": d["sourceRunawayCurrentA"], "lw": d["ledWarnCurrentA"], "nv": d["nodeVoltageErrorV"], "lf": d["lagWarnFrames"], "h": d["holdMs"], "dm": d["dangleListMax"], "nm": d["noDcPathListMax"] });
-    json!({ "h": h, "M": d["messages"], "K": k, "Q": s["quantities"], "G": s["groups"].as_array().unwrap().iter().map(|g| json!([g["name"], g["parts"]])).collect::<Vec<_>>(), "L": led, "P": parts })
+    json!({ "h": h, "M": d["messages"], "K": k, "S": s["solver"], "T": s["tolerance"]["defaultSeed"], "Q": s["quantities"], "G": s["groups"].as_array().unwrap().iter().map(|g| json!([g["name"], g["parts"]])).collect::<Vec<_>>(), "L": led, "P": parts })
 }
 fn compact_string(root: &Path) -> Result<(String, String), String> {
     check(root)?; let (b, s) = load(root)?; let h = hash(&b);
@@ -200,11 +200,15 @@ fn build_y(root: &Path) -> Result<(), String> {
     if tpl.matches(TOKEN).count() != 1 { return Err(format!("template must contain {TOKEN} exactly once")); }
     let (spec, h) = compact_string(root)?;
     let body = squeeze(&tpl).replace(TOKEN, &spec);
-    let out = root.join("coslog-y/CosLog-Y.html");
-    fs::write(&out, &body).map_err(|e| e.to_string())?;
+    if body.len() >= BUDGET {
+        return Err(format!("web build is {} bytes, expected fewer than {BUDGET}", body.len()));
+    }
+    for entry in ["coslog-y/CosLog-Y.html", "index.html"] {
+        let out = root.join(entry);
+        fs::write(&out, &body).map_err(|e| format!("{}: {e}", out.display()))?;
+    }
     let (t, sp) = (squeeze(&tpl).len() - TOKEN.len(), spec.len());
-    println!("CosLog-Y.html  {} bytes ({:.1} KB) of {} budget", body.len(), body.len() as f64 / 1024.0, BUDGET);
+    println!("CosLog-Y.html and index.html  {} bytes each ({:.1} KB) of {} budget", body.len(), body.len() as f64 / 1024.0, BUDGET);
     println!("  code + css + html {t} bytes, spec data {sp} bytes, spec hash {h}");
-    if body.len() > BUDGET { return Err(format!("over budget by {} bytes", body.len() - BUDGET)); }
     Ok(())
 }

@@ -78,6 +78,14 @@ fn gen_spec(spec: &Value, bytes: &[u8]) -> String {
             params.join(", "), state.join(", "), limits.join(", "), layers.join(", ")).unwrap();
     }
     writeln!(o, "];").unwrap();
+    let solver = &spec["solver"];
+    for (name, key) in [("MAX_RATIO", "maxRatio"), ("GROUND_CONDUCTANCE", "groundConductance"), ("CONVERGENCE_TOLERANCE", "convergenceTolerance"), ("RESIDUAL_TOLERANCE", "residualTolerance")] {
+        writeln!(o, "pub const {name}: f64 = {};", f(num(&solver[key]))).unwrap();
+    }
+    for (name, key) in [("UNSOLVABLE_MESSAGE", "unsolvableMessage"), ("INVALID_PARAMETERS_MESSAGE", "invalidParametersMessage")] {
+        writeln!(o, "pub const {name}: &str = {};", q(solver[key].as_str().unwrap())).unwrap();
+    }
+    writeln!(o, "pub const DEFAULT_TOLERANCE_SEED: u64 = {};", spec["tolerance"]["defaultSeed"].as_u64().unwrap()).unwrap();
     let dg = &spec["diagnostics"];
     for (name, key) in [("SOURCE_SHORT_A", "sourceShortCurrentA"), ("SOURCE_RUNAWAY_A", "sourceRunawayCurrentA"), ("LED_WARN_A", "ledWarnCurrentA"), ("NODE_VOLTAGE_ERR_V", "nodeVoltageErrorV"), ("LAG_WARN_FRAMES", "lagWarnFrames"), ("HOLD_MS", "holdMs"), ("DANGLE_LIST_MAX", "dangleListMax"), ("NO_DC_LIST_MAX", "noDcPathListMax")] {
         writeln!(o, "pub const {name}: f64 = {};", f(num(&dg[key]))).unwrap();

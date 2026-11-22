@@ -104,7 +104,7 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub view: Option<View>,
 }
 fn app_name() -> String { "CosLog".into() }
-pub const DEFAULT_SEED: u64 = 0x5EED;
+pub const DEFAULT_SEED: u64 = crate::spec::DEFAULT_TOLERANCE_SEED;
 fn default_seed(v: &Option<u64>) -> bool { v.map_or(true, |x| x == DEFAULT_SEED) }
 const MAX_SAFE: u64 = 1 << 53;
 /// Seeds above 2^53 are written as strings so JSON readers do not lose precision.
